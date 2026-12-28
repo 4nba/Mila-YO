@@ -1,0 +1,210 @@
+diff --git a/rust-core/crates/vela-awg/src/enroll.rs b/rust-core/crates/vela-awg/src/enroll.rs
+index 05b2352..c47afe3 100644
+--- a/rust-core/crates/vela-awg/src/enroll.rs
++++ b/rust-core/crates/vela-awg/src/enroll.rs
+@@ -409,6 +409,16 @@ async fn send_reg_http_once(
+                 ));
+             }
+         }
++        #[cfg(windows)]
++        if !addr.ip().is_loopback() {
++            use std::os::windows::io::AsRawSocket;
++            if !crate::protect_win_raw_socket(sock.as_raw_socket(), addr.is_ipv6()) {
++                return Err(io::Error::new(
++                    io::ErrorKind::PermissionDenied,
++                    "Windows socket protector failed for /reg socket",
++                ));
++            }
++        }
+         let stream = sock.connect(addr).await?;
+         let _ = stream.set_nodelay(true);
+         let wrapped = SplitFirstTlsWriteStream::new(stream, split_hello);
+diff --git a/rust-core/crates/vela-awg/src/lib.rs b/rust-core/crates/vela-awg/src/lib.rs
+index 49e7eab..724e443 100644
+--- a/rust-core/crates/vela-awg/src/lib.rs
++++ b/rust-core/crates/vela-awg/src/lib.rs
+@@ -29,10 +29,15 @@ pub use tunnel::{
+ 
+ /// Callback invoked BEFORE `connect()`/`sendto()` on every outbound WARP/enroll socket (`VpnService.protect`).
+ pub type AwgSocketProtector = fn(i32) -> bool;
++/// Windows callback (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) taking `(raw_socket, is_ipv6)`.
++#[cfg(windows)]
++pub type WinAwgSocketProtector = fn(u64, bool) -> bool;
+ /// Registered host diagnostic log callback `(level, msg)`.
+ pub type AwgLogFn = fn(i32, &str);
+ 
+ static SOCKET_PROTECTOR: RwLock<Option<AwgSocketProtector>> = RwLock::new(None);
++#[cfg(windows)]
++static WIN_SOCKET_PROTECTOR: RwLock<Option<WinAwgSocketProtector>> = RwLock::new(None);
+ static LOG_SINK: RwLock<Option<AwgLogFn>> = RwLock::new(None);
+ 
+ pub fn set_socket_protector(protector: Option<AwgSocketProtector>) {
+@@ -41,6 +46,22 @@ pub fn set_socket_protector(protector: Option<AwgSocketProtector>) {
+     }
+ }
+ 
++#[cfg(windows)]
++pub fn set_win_socket_protector(protector: Option<WinAwgSocketProtector>) {
++    if let Ok(mut guard) = WIN_SOCKET_PROTECTOR.write() {
++        *guard = protector;
++    }
++}
++
++#[cfg(windows)]
++pub fn protect_win_raw_socket(raw_sock: u64, is_ipv6: bool) -> bool {
++    let cb = WIN_SOCKET_PROTECTOR.read().ok().and_then(|g| *g);
++    match cb {
++        Some(f) => f(raw_sock, is_ipv6),
++        None => true,
++    }
++}
++
+ pub fn set_log_sink(sink: Option<AwgLogFn>) {
+     if let Ok(mut guard) = LOG_SINK.write() {
+         *guard = sink;
+diff --git a/rust-core/crates/vela-awg/src/stun_burst.rs b/rust-core/crates/vela-awg/src/stun_burst.rs
+index d994260..d1e0f1f 100644
+--- a/rust-core/crates/vela-awg/src/stun_burst.rs
++++ b/rust-core/crates/vela-awg/src/stun_burst.rs
+@@ -32,6 +32,16 @@ pub fn open_protected_udp(remote: SocketAddr) -> io::Result<tokio::net::UdpSocke
+             ));
+         }
+     }
++    #[cfg(windows)]
++    if !remote.ip().is_loopback() {
++        use std::os::windows::io::AsRawSocket;
++        if !crate::protect_win_raw_socket(sock.as_raw_socket(), remote.is_ipv6()) {
++            return Err(io::Error::new(
++                io::ErrorKind::PermissionDenied,
++                "Windows socket protector(udp) failed",
++            ));
++        }
++    }
+ 
+     sock.connect(&remote.into())?;
+     sock.set_nonblocking(true)?;
+@@ -485,6 +495,16 @@ pub fn fire_standalone_stun_preburst(
+             ));
+         }
+     }
++    #[cfg(windows)]
++    if !endpoint.ip().is_loopback() {
++        use std::os::windows::io::AsRawSocket;
++        if !crate::protect_win_raw_socket(sock.as_raw_socket(), endpoint.is_ipv6()) {
++            return Err(io::Error::new(
++                io::ErrorKind::PermissionDenied,
++                "Windows socket protector(preburstUdp) failed",
++            ));
++        }
++    }
+ 
+     sock.connect(&endpoint.into())?;
+     sock.set_nonblocking(true)?;
+diff --git a/rust-core/crates/vela-dns/src/resolver.rs b/rust-core/crates/vela-dns/src/resolver.rs
+index 99df784..a58562d 100644
+--- a/rust-core/crates/vela-dns/src/resolver.rs
++++ b/rust-core/crates/vela-dns/src/resolver.rs
+@@ -1956,6 +1956,14 @@ impl SmartDnsResolver {
+                     continue;
+                 }
+             }
++            #[cfg(windows)]
++            if !target.ip().is_loopback() {
++                use std::os::windows::io::AsRawSocket;
++                if !vela_dpi::protect_win_socket_if_needed(std_udp.as_raw_socket(), target.is_ipv6()) {
++                    last_err = io::Error::new(io::ErrorKind::PermissionDenied, "Windows socket protector failed UDP:53");
++                    continue;
++                }
++            }
+             if std_udp.set_nonblocking(true).is_err() {
+                 continue;
+             }
+diff --git a/rust-core/crates/vela-dpi/src/lib.rs b/rust-core/crates/vela-dpi/src/lib.rs
+index 3cfa52e..75a41c4 100644
+--- a/rust-core/crates/vela-dpi/src/lib.rs
++++ b/rust-core/crates/vela-dpi/src/lib.rs
+@@ -30,6 +30,8 @@ pub use sys::{
+     BpfStmt, ConnectedSocketOptions, DROP_SACK_CBPF, SocketProtectFn, estimate_auto_ttl,
+     protect_fd_if_needed, release_post_handshake_clamps, set_socket_protector,
+ };
++#[cfg(windows)]
++pub use sys::{WinSocketProtectFn, protect_win_socket_if_needed, set_win_socket_protector};
+ 
+ /// Handshake inspection cap (16 KiB) preventing mid-stream video pauses from firing handshake timers.
+ pub const HANDSHAKE_INSPECT_BYTE_CAP: usize = 16 * 1024;
+diff --git a/rust-core/crates/vela-dpi/src/sys.rs b/rust-core/crates/vela-dpi/src/sys.rs
+index 894fef7..4b6e726 100644
+--- a/rust-core/crates/vela-dpi/src/sys.rs
++++ b/rust-core/crates/vela-dpi/src/sys.rs
+@@ -16,10 +16,15 @@ use tokio::net::{TcpSocket, TcpStream};
+ 
+ /// Registered host callback (`VpnService.protect` + physical `Network.bindSocket`) returning `true` on success.
+ pub type SocketProtectFn = fn(i32) -> bool;
++/// Windows host callback (`IP_UNICAST_IF` / `IPV6_UNICAST_IF` physical NIC binding) taking `(raw_socket, is_ipv6)`.
++#[cfg(windows)]
++pub type WinSocketProtectFn = fn(u64, bool) -> bool;
+ /// Registered host diagnostic log callback `(level, msg)`.
+ pub type NativeLogFn = fn(i32, &str);
+ 
+ static SOCKET_PROTECTOR: RwLock<Option<SocketProtectFn>> = RwLock::new(None);
++#[cfg(windows)]
++static WIN_SOCKET_PROTECTOR: RwLock<Option<WinSocketProtectFn>> = RwLock::new(None);
+ static LOG_SINK: RwLock<Option<NativeLogFn>> = RwLock::new(None);
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ static LAST_VMSPLICE_LOG_MS: AtomicU64 = AtomicU64::new(0);
+@@ -43,6 +48,19 @@ pub fn set_socket_protector(cb: Option<SocketProtectFn>) {
+     *SOCKET_PROTECTOR.write() = cb;
+ }
+ 
++#[cfg(windows)]
++pub fn set_win_socket_protector(cb: Option<WinSocketProtectFn>) {
++    *WIN_SOCKET_PROTECTOR.write() = cb;
++}
++
++#[cfg(windows)]
++pub fn protect_win_socket_if_needed(raw_sock: u64, is_ipv6: bool) -> bool {
++    match *WIN_SOCKET_PROTECTOR.read() {
++        Some(cb) => cb(raw_sock, is_ipv6),
++        None => true,
++    }
++}
++
+ pub fn set_log_sink(cb: Option<NativeLogFn>) {
+     *LOG_SINK.write() = cb;
+ }
+@@ -169,6 +187,16 @@ pub async fn connect_protected_tcp(
+     }
+     #[cfg(not(unix))]
+     let _ = opts;
++    #[cfg(windows)]
++    if !addr.ip().is_loopback() {
++        use std::os::windows::io::AsRawSocket;
++        if !protect_win_socket_if_needed(tokio_socket.as_raw_socket(), addr.is_ipv6()) {
++            return Err(io::Error::new(
++                io::ErrorKind::PermissionDenied,
++                "Windows socket protector rejected outbound DPI socket",
++            ));
++        }
++    }
+ 
+     let _ = tokio_socket.set_nodelay(true);
+     let keepalive = TcpKeepalive::new()
+diff --git a/rust-core/crates/vela-tun/src/tcp_stack.rs b/rust-core/crates/vela-tun/src/tcp_stack.rs
+index 28b3902..0fd8e43 100644
+--- a/rust-core/crates/vela-tun/src/tcp_stack.rs
++++ b/rust-core/crates/vela-tun/src/tcp_stack.rs
+@@ -1638,6 +1638,14 @@ fn relay_non_warp_udp(
+                     return;
+                 }
+             }
++            #[cfg(windows)]
++            if !dst_ip.is_loopback() {
++                use std::os::windows::io::AsRawSocket;
++                if !vela_dpi::protect_win_socket_if_needed(std_sock.as_raw_socket(), dst_ip.is_ipv6()) {
++                    remove_if_current(&nat_ref);
++                    return;
++                }
++            }
+             if std_sock.connect(SocketAddr::new(dst_ip, dst_port)).is_err()
+                 || std_sock.set_nonblocking(true).is_err()
+             {

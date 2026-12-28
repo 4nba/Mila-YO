@@ -1,0 +1,10 @@
+/target
+/data
+/dist
+/upstream
+*.log
+*.exe
+*.zip
+*.conf
+masque-config.json
+autopilot-triplets.tsv

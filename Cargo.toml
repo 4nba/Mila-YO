@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/milayo-core",
+    "crates/milayo-cli",
+]
+exclude = [
+    "upstream",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Mila YO — Windows/Desktop clean-room anti-censorship suite powered by VelaMirel, usque-rs, and tg-ws-proxy-rs"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+wintun-bindings = "0.7"
+
+# Upstream VelaMirel MIT crates (kept unmodified in upstream/VelaMirel)
+vela-proto = { path = "upstream/VelaMirel/rust-core/crates/vela-proto" }
+vela-dpi = { path = "upstream/VelaMirel/rust-core/crates/vela-dpi" }
+vela-dns = { path = "upstream/VelaMirel/rust-core/crates/vela-dns" }
+vela-awg = { path = "upstream/VelaMirel/rust-core/crates/vela-awg" }
+vela-tun = { path = "upstream/VelaMirel/rust-core/crates/vela-tun" }
+vela-autopilot = { path = "upstream/VelaMirel/rust-core/crates/vela-autopilot" }
+
+# Upstream Telegram MTProto WebSocket proxy (MIT)
+tg-ws-proxy-rs = { path = "upstream/tg-ws-proxy-rs" }
+
+# Upstream Cloudflare WARP MASQUE HTTP/3 & HTTP/2 crates (MIT)
+usque-config = { path = "upstream/usque-rs/crates/usque-config" }
+usque-crypto = { path = "upstream/usque-rs/crates/usque-crypto" }
+usque-cloudflare-api = { path = "upstream/usque-rs/crates/usque-cloudflare-api" }
+usque-masque = { path = "upstream/usque-rs/crates/usque-masque" }
+usque-tunnel-core = { path = "upstream/usque-rs/crates/usque-tunnel-core" }
+usque-virtual-net = { path = "upstream/usque-rs/crates/usque-virtual-net" }
+usque-proxy-socks = { path = "upstream/usque-rs/crates/usque-proxy-socks" }
+
+[patch.crates-io]
+h3 = { path = "upstream/usque-rs/vendor/h3" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
