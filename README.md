@@ -1,6 +1,6 @@
 # Mila YO
 
-Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, zero proprietary `.so` blobs, zero registration required) combining:
+Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, zero proprietary `.so` blobs, zero registration required) with a native **Tauri 2 desktop UI (`MilaYO.exe`)** and standalone CLI (`milayo.exe`), combining:
 
 - **`VelaMirel` Rust core** — cascade TCP/UDP DPI desynchronizer, deterministic Autopilot with ISP/ASN caching, Smart-DNS (DoH/DoT, AI Smart-DNS, Game Smart-DNS, YouTube EU no-ECS), pure-Rust WireGuard/AmneziaWG (`Jc`/`Jmin`/`Jmax`/`S1`/`S2`/`H1..H4`/`I1..I5`), and `smoltcp` L3/L4 TUN router.
 - **`usque-rs`** — Cloudflare WARP MASQUE over HTTP/3 (QUIC) and HTTP/2 (TCP fallback when UDP is blocked).
@@ -11,18 +11,15 @@ Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, ze
 
 ## Install on Another PC (No Rust / No Build Needed)
 
-1. Download **`milayo-vX.Y.Z-windows-x86_64.zip`** from **GitHub Releases** and extract it to any folder (for example, `C:\MilaYO\`).
-2. **Option A — User-space mode (no Administrator rights needed):**
-   - Double-click **`start-milayo.cmd`** (or run `milayo.exe run`).
-   - Point your browser/system proxy to `socks5://127.0.0.1:10808`, Telegram to the printed `tg://proxy?...` link, and optional DNS to `127.0.0.1:1053`.
-3. **Option B — System-wide L3 Hybrid mode (all apps automatically):**
-   - Place signed **`wintun.dll`** (64-bit, from `wintun.net` or an existing WireGuard/AmneziaVPN/Tailscale install) next to `milayo.exe`.
-   - Double-click **`start-milayo-tun-admin.cmd`** (auto-elevates to Administrator).
-   - YouTube & fast traffic go through DPI directly, blocked services & Telegram VoIP go through auto-enrolled Cloudflare WARP AWG, and Russian domestic sites stay direct. Press `Ctrl+C` to stop and restore routes.
+1. Download **`milayo-v0.2.0-windows-x86_64.zip`** from **GitHub Releases** and extract it to any folder (for example, `C:\MilaYO\`).
+2. **Run `MilaYO.exe`** (native window + system tray, no console window):
+   - **Local Proxy mode (default, no Administrator rights):** click **Подключить** — starts SOCKS5 DPI (`127.0.0.1:10808`), Smart-DNS (`127.0.0.1:1053`), and Telegram WS (`127.0.0.1:1443`) with 1-click copy / **Открыть TG** buttons.
+   - **System-wide L3 Hybrid mode (all apps automatically):** place signed 64-bit **`wintun.dll`** (from `wintun.net` or an existing WireGuard / AmneziaVPN / Tailscale install) next to `MilaYO.exe`, switch to **Системный TUN (весь ПК)**, and click **Перезапустить от имени администратора**.
+   - Closing the window hides Mila YO to the system tray without interrupting active connections; right-click the tray icon to disconnect or exit cleanly.
 
 ---
 
-## CLI Quick Reference
+## CLI Quick Reference (`milayo.exe`)
 
 ```powershell
 # Self-diagnostics (checks wintun.dll, warpscout, and live out-of-the-box Smart-DNS)
@@ -41,16 +38,12 @@ Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, ze
 .\milayo.exe run --masque 127.0.0.1:10809 --masque-auto-register
 .\milayo.exe run --masque 127.0.0.1:10809 --masque-http2 --masque-auto-register
 
-# Share DPI SOCKS5 across LAN
-.\milayo.exe run --bind 0.0.0.0 --socks-port 10808
-
 # Standalone utilities
 .\milayo.exe presets
 .\milayo.exe dsl-test "-r1+s -s0+s -s0+sm"
 .\milayo.exe awg-enroll --out data/warp-awg.json
 .\milayo.exe awg-probe --conf C:\path\to\profile.conf
 .\milayo.exe masque-register --out data/masque-config.json
-.\milayo.exe masque-socks --bind 127.0.0.1:10809 --auto-register
 .\milayo.exe tg-proxy --bind 127.0.0.1:1443
 ```
 
@@ -66,16 +59,15 @@ cd Mila-YO
 # 2. Bootstrap upstream MIT repositories and apply local patches (h3 + Windows socket protector)
 powershell -ExecutionPolicy Bypass -File .\scripts\update-upstreams.ps1 -PrepareOnly
 
-# 3. Test & build release binary
+# 3. Build frontend UI (React + TypeScript)
+cd ui
+npm ci
+npm run build
+cd ..
+
+# 4. Test & build release binaries (MilaYO.exe + milayo.exe)
 cargo test --workspace
-cargo build --release
-```
-
-To check or pull upstream updates (`VelaMirel`, `usque-rs`, `tg-ws-proxy-rs`), reapply patches, run tests, and rebuild `dist\milayo.exe`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\update-upstreams.ps1 -CheckOnly
-powershell -ExecutionPolicy Bypass -File .\scripts\update-upstreams.ps1
+cargo build --release -p milayo-desktop -p milayo-cli
 ```
 
 ## HTTP Control API (`127.0.0.1:17890`)

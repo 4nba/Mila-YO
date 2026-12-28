@@ -2,6 +2,8 @@
 /data
 /dist
 /upstream
+/ui/node_modules
+/ui/dist
 *.log
 *.exe
 *.zip

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Windows x86_64
+    name: Windows x86_64 (GUI + CLI)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -22,6 +22,13 @@ jobs:
         with:
           components: clippy
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
       - name: Bootstrap & patch upstream MIT crates
         shell: pwsh
         run: ./scripts/update-upstreams.ps1 -PrepareOnly
@@ -29,15 +36,22 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Clippy & tests
+      - name: Build desktop frontend (React + TypeScript)
+        working-directory: ui
         shell: pwsh
         run: |
-          cargo clippy -p milayo-core -p milayo-cli --all-targets -- -D warnings
+          npm ci
+          npm run build
+
+      - name: Clippy & tests (core + cli + desktop)
+        shell: pwsh
+        run: |
+          cargo clippy -p milayo-core -p milayo-cli -p milayo-desktop --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release binary
+      - name: Build release binaries (MilaYO.exe + milayo.exe)
         shell: pwsh
-        run: cargo build --release
+        run: cargo build --release -p milayo-desktop -p milayo-cli
 
       - name: Package portable Windows archive
         shell: pwsh
@@ -45,6 +59,7 @@ jobs:
           $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
           $stage = "release-stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/MilaYO.exe" "$stage/MilaYO.exe"
           Copy-Item "target/release/milayo.exe" "$stage/milayo.exe"
           Copy-Item "README.md" "$stage/README.md"
           Copy-Item "LICENSE" "$stage/LICENSE"
