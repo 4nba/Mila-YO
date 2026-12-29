@@ -7,6 +7,7 @@ import type {
   DoctorReport,
   LogEntry,
   NavTab,
+  NetworkProbeReport,
   PresetItem,
   RoutingMode,
   TransportScope,
@@ -36,6 +37,7 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   awg_conf_path: "",
   warp_split_domains: "",
   bypass_domains: "",
+  system_proxy: true,
   minimize_to_tray: true,
 };
 
@@ -105,12 +107,15 @@ export default function App() {
     tg_listen: null,
     masque_addr: null,
     tun_summary: null,
+    system_proxy_addr: null,
     api_addr: null,
     status: null,
   });
   const [presets, setPresets] = useState<PresetItem[]>([]);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
+  const [channelProbe, setChannelProbe] = useState<NetworkProbeReport | null>(null);
+  const [probeBusy, setProbeBusy] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [dslInput, setDslInput] = useState("");
   const [dslTestResult, setDslTestResult] = useState<string | null>(null);
@@ -272,6 +277,39 @@ export default function App() {
     }
   };
 
+  const handleRunChannelProbe = async () => {
+    setProbeBusy(true);
+    try {
+      await invoke("save_settings", { settings });
+      const rep = await invoke<NetworkProbeReport>("run_channel_probe");
+      setChannelProbe(rep);
+      showToast(`Тест каналов завершён (${rep.elapsed_ms} мс)`);
+    } catch (err) {
+      showToast(`Ошибка теста каналов: ${String(err)}`);
+    } finally {
+      setProbeBusy(false);
+    }
+  };
+
+  const handleApplyRecommendedMode = async () => {
+    if (!channelProbe?.recommended_mode) return;
+    const mode = channelProbe.recommended_mode;
+    const needsTun = mode === "hybrid" || mode === "warp";
+    const nextPatch: Partial<DesktopSettings> = {
+      routing_mode: mode,
+      masque_http2: channelProbe.recommend_masque_http2,
+      ...(needsTun && runtime.is_admin && runtime.wintun_path
+        ? { transport_scope: "tun" as TransportScope }
+        : {}),
+    };
+    await updateSettings(nextPatch);
+    showToast(
+      `Выбран режим: ${MODES.find((m) => m.id === mode)?.title ?? mode}${
+        mode === "masque" && channelProbe.recommend_masque_http2 ? " (HTTP/2 TCP)" : ""
+      }`,
+    );
+  };
+
   const handleRescanAutopilot = async () => {
     try {
       await invoke("trigger_rescan");
@@ -393,7 +431,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Mila YO</div>
-            <div className="brand-sub">v0.2.1 · MIT</div>
+            <div className="brand-sub">v0.3.0 · MIT</div>
           </div>
         </div>
 
@@ -470,7 +508,10 @@ export default function App() {
             <span className={`dot ${runtime.phase}`} />
             <span>{phaseLabel(runtime.phase)}</span>
             {runtime.tun_summary && <span className="badge ok">TUN</span>}
-            {isRunning && !runtime.tun_summary && <span className="badge accent">Локально</span>}
+            {runtime.system_proxy_addr && <span className="badge ok">Прокси Windows</span>}
+            {isRunning && !runtime.tun_summary && !runtime.system_proxy_addr && (
+              <span className="badge accent">Локально</span>
+            )}
           </div>
 
           <div className="topbar-meta tabular">
@@ -528,6 +569,31 @@ export default function App() {
                       ))}
                     </div>
                   </div>
+                  {settings.transport_scope === "local" && (
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        marginTop: 10,
+                        fontSize: 12,
+                        color: "var(--text-muted)",
+                        cursor: isRunning || isBusy ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={settings.system_proxy}
+                        disabled={isRunning || isBusy}
+                        onChange={(e) =>
+                          void updateSettings({ system_proxy: e.target.checked })
+                        }
+                      />
+                      <span>
+                        Автонастройка прокси Windows (браузеры работают сразу без прав админа; откатывается при остановке)
+                      </span>
+                    </label>
+                  )}
                 </div>
 
                 <button
@@ -582,13 +648,69 @@ export default function App() {
                   </div>
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    disabled={doctorBusy}
-                    onClick={() => void handleRunDoctor()}
+                    className="btn btn-sm btn-primary"
+                    disabled={probeBusy}
+                    onClick={() => void handleRunChannelProbe()}
                   >
-                    {doctorBusy ? "Проверка…" : "Тест сети (Doctor)"}
+                    {probeBusy ? "Проверяем каналы…" : "Тест каналов"}
                   </button>
                 </div>
+
+                {channelProbe && (
+                  <div
+                    style={{
+                      marginBottom: 12,
+                      padding: "10px 12px",
+                      borderRadius: 8,
+                      border: "1px solid var(--stroke)",
+                      background: "var(--bg)",
+                    }}
+                  >
+                    <div className="endpoints-grid tabular" style={{ marginBottom: 8 }}>
+                      {[
+                        { name: "DPI · YouTube", ch: channelProbe.dpi },
+                        { name: "WARP AWG · UDP", ch: channelProbe.awg },
+                        { name: "WARP MASQUE", ch: channelProbe.masque },
+                      ].map((item) => (
+                        <div key={item.name} className="metric-tile">
+                          <div className="mode-head">
+                            <span className="metric-label">{item.name}</span>
+                            <span className={`badge ${item.ch.ok ? "ok" : "err"}`}>
+                              {item.ch.ok ? `${item.ch.rtt_ms} мс` : "FAIL"}
+                            </span>
+                          </div>
+                          <div
+                            className="mono"
+                            style={{ fontSize: 11.5, marginTop: 4, color: "var(--text-muted)" }}
+                          >
+                            {item.ch.detail}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        fontSize: 12,
+                      }}
+                    >
+                      <span>{channelProbe.reason_ru}</span>
+                      {channelProbe.recommended_mode && !isRunning && !isBusy && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => void handleApplyRecommendedMode()}
+                        >
+                          Применить{" "}
+                          {MODES.find((m) => m.id === channelProbe.recommended_mode)?.title}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="mode-grid" role="radiogroup" aria-label="Режим маршрутизации">
                   {MODES.map((m) => (
@@ -609,6 +731,26 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+
+                {settings.transport_scope === "local" &&
+                  (settings.routing_mode === "hybrid" || settings.routing_mode === "warp") && (
+                    <div className="banner warn" style={{ marginTop: 10 }}>
+                      <span>
+                        Туннель <strong>WARP AWG</strong> работает в режиме{" "}
+                        <strong>Системный TUN</strong>. В локальном прокси без прав админа
+                        используйте <strong>DPI</strong> или <strong>WARP MASQUE</strong>.
+                      </span>
+                      {!isRunning && !isBusy && (
+                        <button
+                          type="button"
+                          className="btn btn-warn btn-sm"
+                          onClick={() => void updateSettings({ transport_scope: "tun" })}
+                        >
+                          Переключить на TUN
+                        </button>
+                      )}
+                    </div>
+                  )}
               </section>
 
               <section className="card">
@@ -968,6 +1110,19 @@ export default function App() {
                     type="checkbox"
                     checked={settings.lan_share}
                     onChange={(e) => void updateSettings({ lan_share: e.target.checked })}
+                  />
+                </div>
+                <div className="toggle-row">
+                  <div>
+                    <strong>Автонастройка системного прокси Windows (без UAC)</strong>
+                    <div className="card-sub">
+                      Прописывает SOCKS5 в параметрах Windows для браузеров и возвращает обратно при остановке
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.system_proxy}
+                    onChange={(e) => void updateSettings({ system_proxy: e.target.checked })}
                   />
                 </div>
                 <div className="toggle-row">

@@ -26,6 +26,10 @@ pub struct MilaConfig {
     /// Optional Windows system-wide L3 Wintun hybrid router (requires Administrator rights).
     #[cfg(windows)]
     pub tun: Option<TunWinConfig>,
+    /// Automatically set Windows per-user system SOCKS5 proxy (HKCU Internet Settings, no UAC required)
+    /// pointing to WARP MASQUE (when active) or DPI SOCKS5, and restore on stop.
+    #[cfg(windows)]
+    pub system_proxy: bool,
     /// DPI preset name: `auto`, `home`, `mobile`, `aggressive16k`.
     pub dpi_preset: String,
     /// Optional custom ByeDPI/Flowseal DSL strategy (disables autopilot auto-overwrite).
@@ -61,6 +65,8 @@ impl Default for MilaConfig {
             masque: None,
             #[cfg(windows)]
             tun: None,
+            #[cfg(windows)]
+            system_proxy: false,
             dpi_preset: "home".to_owned(),
             custom_dsl: None,
             autopilot_enabled: true,

@@ -4,6 +4,9 @@ pub mod config;
 pub mod dns_server;
 pub mod doctor;
 pub mod masque;
+pub mod network_probe;
+#[cfg(windows)]
+pub mod sys_proxy;
 pub mod tg_proxy;
 #[cfg(windows)]
 pub mod tun_win;
@@ -29,6 +32,8 @@ use crate::api::ControlApiServer;
 use crate::config::MilaConfig;
 use crate::dns_server::SmartDnsServer;
 use crate::masque::MasqueSocksServer;
+#[cfg(windows)]
+use crate::sys_proxy::WindowsSystemProxy;
 use crate::tg_proxy::{TgProxyInfo, TgWsProxyServer};
 #[cfg(windows)]
 use crate::tun_win::WinTunRuntime;
@@ -55,6 +60,8 @@ pub struct MilaEngine {
     masque_server: Mutex<Option<MasqueSocksServer>>,
     #[cfg(windows)]
     tun_runtime: Mutex<Option<WinTunRuntime>>,
+    #[cfg(windows)]
+    sys_proxy: Mutex<Option<WindowsSystemProxy>>,
     tick_shutdown: Mutex<Option<watch::Sender<bool>>>,
     tick_task: Mutex<Option<JoinHandle<()>>>,
     api_server: Mutex<Option<ControlApiServer>>,
@@ -91,6 +98,8 @@ impl MilaEngine {
             masque_server: Mutex::new(None),
             #[cfg(windows)]
             tun_runtime: Mutex::new(None),
+            #[cfg(windows)]
+            sys_proxy: Mutex::new(None),
             tick_shutdown: Mutex::new(None),
             tick_task: Mutex::new(None),
             api_server: Mutex::new(None),
@@ -296,12 +305,6 @@ impl MilaEngine {
         };
 
         let masque_addr = if let Some(masque_cfg) = self.config.masque.as_ref() {
-            #[cfg(windows)]
-            if self.config.tun.is_some() {
-                warn!(
-                    "Running --masque alongside --tun is experimental: usque-masque sockets do not yet bind IP_UNICAST_IF and may route through Wintun"
-                );
-            }
             let srv = MasqueSocksServer::start(masque_cfg)
                 .await
                 .context("failed to start Cloudflare WARP MASQUE proxy")?;
@@ -347,6 +350,29 @@ impl MilaEngine {
         };
         #[cfg(not(windows))]
         let tun_summary: Option<String> = None;
+
+        #[cfg(windows)]
+        let system_proxy_addr = if self.config.system_proxy && self.config.tun.is_none() {
+            let (proxy_host, proxy_port) = if let Some(m) = masque_addr {
+                (m.ip().to_string(), m.port())
+            } else {
+                (self.config.socks_bind_host.clone(), socks_port)
+            };
+            let backup_path = self
+                .config
+                .store_path
+                .parent()
+                .map(|p| p.join("sys-proxy-backup.json"));
+            let guard = WindowsSystemProxy::enable_socks5(&proxy_host, proxy_port, backup_path)
+                .context("failed to enable Windows system SOCKS5 proxy")?;
+            let active = guard.active_server().to_owned();
+            *self.sys_proxy.lock() = Some(guard);
+            Some(active)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let system_proxy_addr: Option<String> = None;
 
         if self.autopilot_enabled.load(Ordering::Acquire) {
             self.start_autopilot_probe(self.config.force_rescan);
@@ -395,6 +421,7 @@ impl MilaEngine {
             tg_info,
             masque_addr,
             tun_summary,
+            system_proxy_addr,
             api_addr,
         })
     }
@@ -512,6 +539,17 @@ impl MilaEngine {
             .unwrap_or_else(|| "{\"running\":false}".to_owned());
         #[cfg(not(windows))]
         let tun_json = "{\"running\":false}".to_owned();
+        #[cfg(windows)]
+        let sys_proxy_json = self
+            .sys_proxy
+            .lock()
+            .as_ref()
+            .map(|p| {
+                serde_json::json!({ "enabled": true, "server": p.active_server() }).to_string()
+            })
+            .unwrap_or_else(|| "{\"enabled\":false}".to_owned());
+        #[cfg(not(windows))]
+        let sys_proxy_json = "{\"enabled\":false}".to_owned();
         let warpscout_found =
             crate::warpscout::find_warpscout_binary(self.config.warpscout_bin.as_deref())
                 .map(|p| p.display().to_string());
@@ -519,7 +557,7 @@ impl MilaEngine {
             serde_json::to_string(&warpscout_found).unwrap_or_else(|_| "null".to_owned());
 
         format!(
-            "{{\"service\":\"Mila YO\",\"version\":\"{}\",\"dpi\":{},\"autopilot\":{},\"dns\":{},\"tg_proxy\":{},\"masque\":{},\"tun\":{},\"warpscout\":{}}}",
+            "{{\"service\":\"Mila YO\",\"version\":\"{}\",\"dpi\":{},\"autopilot\":{},\"dns\":{},\"tg_proxy\":{},\"masque\":{},\"tun\":{},\"system_proxy\":{},\"warpscout\":{}}}",
             env!("CARGO_PKG_VERSION"),
             dpi_json,
             autopilot_json,
@@ -527,6 +565,7 @@ impl MilaEngine {
             tg_json,
             masque_json,
             tun_json,
+            sys_proxy_json,
             warpscout_json,
         )
     }
@@ -557,6 +596,9 @@ impl MilaEngine {
         }
         #[cfg(windows)]
         {
+            if let Some(mut sp) = self.sys_proxy.lock().take() {
+                sp.restore();
+            }
             let tun = self.tun_runtime.lock().take();
             if let Some(tun) = tun {
                 tun.stop().await;
@@ -595,6 +637,7 @@ pub struct MilaRuntimeEndpoints {
     pub tg_info: Option<TgProxyInfo>,
     pub masque_addr: Option<SocketAddr>,
     pub tun_summary: Option<String>,
+    pub system_proxy_addr: Option<String>,
     pub api_addr: Option<SocketAddr>,
 }
 

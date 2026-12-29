@@ -11,10 +11,11 @@ Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, ze
 
 ## Install on Another PC (No Rust / No Build Needed)
 
-1. Download **`milayo-v0.2.1-windows-x86_64.zip`** from **GitHub Releases** and extract it to any folder (for example, `C:\MilaYO\`).
+1. Download **`milayo-v0.3.0-windows-x86_64.zip`** from **GitHub Releases** and extract it to any folder (for example, `C:\MilaYO\`).
 2. **Run `MilaYO.exe`** (native window + system tray, no console window):
-   - **Local Proxy mode (default, no Administrator rights):** click **Подключить** — starts SOCKS5 DPI (`127.0.0.1:10808`), Smart-DNS (`127.0.0.1:1053`), and Telegram WS (`127.0.0.1:1443`) with 1-click copy / **Открыть TG** buttons.
-   - **System-wide L3 Hybrid mode (all apps automatically):** place signed 64-bit **`wintun.dll`** (from `wintun.net` or an existing WireGuard / AmneziaVPN / Tailscale install) next to `MilaYO.exe`, switch to **Системный TUN (весь ПК)**, and click **Перезапустить от имени администратора**.
+   - **Local Proxy mode (default, no Administrator rights):** click **Подключить** — starts SOCKS5 DPI (`127.0.0.1:10808`), Smart-DNS (`127.0.0.1:1053`), and Telegram WS (`127.0.0.1:1443`), and optionally sets Windows per-user system SOCKS5 proxy automatically (restoring previous settings on stop/exit).
+   - **1-Click Channel Probe (`Тест каналов`):** measures live RTT across `DPI · YouTube`, `WARP AWG · UDP`, and `WARP MASQUE (H3/H2)` in parallel and recommends the best mode for your ISP.
+   - **System-wide L3 Hybrid mode (all apps automatically):** place signed 64-bit **`wintun.dll`** (from `wintun.net` or an existing WireGuard / AmneziaVPN / Tailscale install) next to `MilaYO.exe`, switch to **Системный TUN (весь ПК)**, and click **Перезапустить от имени администратора**. All outbound sockets (`vela-dpi`, `vela-dns`, `vela-awg`, `usque-masque`) are protected against loops via Winsock `IP_UNICAST_IF`.
    - Closing the window hides Mila YO to the system tray without interrupting active connections; right-click the tray icon to disconnect or exit cleanly.
 
 ---

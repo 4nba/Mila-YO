@@ -154,11 +154,13 @@ pub fn install_socket_protectors(if_index: u32) {
     PHYSICAL_IF_INDEX.store(if_index, Ordering::Release);
     vela_dpi::set_win_socket_protector(Some(win_socket_protector));
     vela_awg::set_win_socket_protector(Some(win_socket_protector));
+    usque_masque::set_win_socket_protector(Some(win_socket_protector));
 }
 
 pub fn clear_socket_protectors() {
     vela_dpi::set_win_socket_protector(None);
     vela_awg::set_win_socket_protector(None);
+    usque_masque::set_win_socket_protector(None);
     PHYSICAL_IF_INDEX.store(0, Ordering::Release);
 }
 

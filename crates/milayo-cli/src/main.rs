@@ -10,6 +10,7 @@ use milayo_core::awg_conf::{
 use milayo_core::config::MilaConfig;
 use milayo_core::doctor::run_doctor;
 use milayo_core::masque::{MasqueServerConfig, MasqueSocksServer, register_masque_account};
+use milayo_core::network_probe::{NetworkProbeOptions, run_network_probe};
 use milayo_core::tg_proxy::{TgProxyConfig, TgWsProxyServer};
 #[cfg(windows)]
 use milayo_core::tun_win::{TunMode, TunWinConfig};
@@ -88,6 +89,9 @@ struct RunArgs {
     /// Extra comma-separated domains bypassed directly without WARP in TUN mode
     #[arg(long, value_delimiter = ',')]
     bypass_domains: Vec<String>,
+    /// Automatically configure Windows per-user system SOCKS5 proxy (no UAC needed, restores on exit)
+    #[arg(long)]
+    system_proxy: bool,
     /// Local HTTP JSON Control API listen address (pass "off" to disable)
     #[arg(long, default_value = "127.0.0.1:17890")]
     api: String,
@@ -224,6 +228,25 @@ enum Commands {
         store: PathBuf,
     },
 
+    /// Parallel 1-click channel probe across DPI (YouTube), WARP AWG (UDP), and WARP MASQUE (H3/H2)
+    Probe {
+        /// Optional WireGuard / AmneziaWG .conf file to probe instead of auto-enrolled WARP
+        #[arg(long)]
+        awg_conf: Option<PathBuf>,
+        /// Optional custom DPI strategy to test
+        #[arg(long)]
+        dsl: Option<String>,
+        /// Custom SNI host for MASQUE TLS probe
+        #[arg(long, default_value = "consumer-masque.cloudflareclient.com")]
+        sni: String,
+        /// Use mobile DPI profile
+        #[arg(long)]
+        mobile: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Delegate endpoint scanning / junk / SNI discovery to local warpscout.exe
     Warpscout {
         /// Explicit path to warpscout.exe
@@ -268,6 +291,7 @@ async fn main() -> Result<()> {
                 wintun_dll,
                 warp_split_domains,
                 bypass_domains,
+                system_proxy,
                 api,
                 preset,
                 dsl,
@@ -327,6 +351,8 @@ async fn main() -> Result<()> {
                 masque: masque_cfg,
                 #[cfg(windows)]
                 tun: tun_cfg,
+                #[cfg(windows)]
+                system_proxy,
                 dpi_preset: preset,
                 custom_dsl: dsl,
                 autopilot_enabled: !no_autopilot,
@@ -355,6 +381,9 @@ async fn main() -> Result<()> {
             }
             if let Some(t) = endpoints.tun_summary {
                 println!("  System TUN : {t}");
+            }
+            if let Some(sp) = endpoints.system_proxy_addr {
+                println!("  Win Proxy  : {sp} (restores automatically on exit)");
             }
             if let Some(a) = endpoints.api_addr {
                 println!("  Control API: http://{a}/status");
@@ -561,6 +590,40 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+            }
+        }
+
+        Commands::Probe {
+            awg_conf,
+            dsl,
+            sni,
+            mobile,
+            json,
+        } => {
+            let report = run_network_probe(NetworkProbeOptions {
+                is_mobile: mobile,
+                dpi_strategy: dsl,
+                awg_conf,
+                masque_sni: sni,
+            })
+            .await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let fmt_ch = |name: &str, ch: &milayo_core::network_probe::ProbeChannelStatus| {
+                    let badge = if ch.ok { "OK  " } else { "FAIL" };
+                    println!("  [{badge}] {:<14} {:>4} ms  ({})", name, ch.rtt_ms, ch.detail);
+                };
+                println!("Mila YO Channel Probe ({} ms):", report.elapsed_ms);
+                fmt_ch("DPI YouTube", &report.dpi);
+                fmt_ch("WARP AWG UDP", &report.awg);
+                fmt_ch("WARP MASQUE", &report.masque);
+                println!(
+                    "\nRecommended mode: {} (masque_http2={})",
+                    report.recommended_mode.as_deref().unwrap_or("none"),
+                    report.recommend_masque_http2
+                );
+                println!("Reason: {}", report.reason_ru);
             }
         }
 

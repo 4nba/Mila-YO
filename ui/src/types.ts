@@ -27,6 +27,7 @@ export interface DesktopSettings {
   awg_conf_path: string;
   warp_split_domains: string;
   bypass_domains: string;
+  system_proxy: boolean;
   minimize_to_tray: boolean;
 }
 
@@ -134,8 +135,27 @@ export interface AppRuntimeState {
   tg_listen: string | null;
   masque_addr: string | null;
   tun_summary: string | null;
+  system_proxy_addr: string | null;
   api_addr: string | null;
   status: EngineStatusPayload | null;
+}
+
+export interface ProbeChannelStatus {
+  ok: boolean;
+  rtt_ms: number;
+  detail: string;
+}
+
+export interface NetworkProbeReport {
+  dpi: ProbeChannelStatus;
+  awg: ProbeChannelStatus;
+  masque: ProbeChannelStatus;
+  runet_ok: boolean | null;
+  recommended_mode: RoutingMode | null;
+  recommend_masque_http2: boolean;
+  reason_code: string;
+  reason_ru: string;
+  elapsed_ms: number;
 }
 
 export interface PresetItem {

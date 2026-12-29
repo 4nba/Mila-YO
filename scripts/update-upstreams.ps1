@@ -102,6 +102,25 @@ function Ensure-VelaWindowsProtectPatch {
     }
 }
 
+function Ensure-UsqueWindowsProtectPatch {
+    $usqueRoot = Join-Path $upstreamDir "usque-rs"
+    $patchFile = Join-Path $patchesDir "usque-windows-protect.patch"
+    if (-not (Test-Path $patchFile)) {
+        throw "Missing required patch file: $patchFile"
+    }
+    $libRs = Join-Path $usqueRoot "crates\usque-masque\src\lib.rs"
+    $libContent = Get-Content -Raw -Encoding UTF8 $libRs
+    if ($libContent -match "set_win_socket_protector") {
+        Write-Host "  [usque-rs] Windows socket protector patch already applied." -ForegroundColor Green
+        return
+    }
+    Write-Host "  Applying patches/usque-windows-protect.patch to upstream/usque-rs..." -ForegroundColor Yellow
+    git -C $usqueRoot apply --whitespace=nowarn $patchFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply patches/usque-windows-protect.patch to usque-rs"
+    }
+}
+
 Write-Host "=== Mila YO Upstream Sync ===" -ForegroundColor Cyan
 Ensure-UpstreamsCloned
 
@@ -143,6 +162,7 @@ if (-not $PrepareOnly) {
 }
 
 Ensure-UsqueH3Patch
+Ensure-UsqueWindowsProtectPatch
 Ensure-VelaWindowsProtectPatch
 
 if ($PrepareOnly) {
@@ -162,14 +182,14 @@ try {
     }
 
     if (-not $SkipReleaseBuild) {
-        Write-Host "`n=== Building release milayo.exe ===" -ForegroundColor Cyan
-        cargo build --release
+        Write-Host "`n=== Building release milayo-cli.exe ===" -ForegroundColor Cyan
+        cargo build --release -p milayo-cli
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
         $distDir = Join-Path $root "dist"
         New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-        Copy-Item -Force (Join-Path $root "target\release\milayo.exe") (Join-Path $distDir "milayo.exe")
-        $sizeMb = [math]::Round((Get-Item (Join-Path $distDir "milayo.exe")).Length / 1MB, 2)
-        Write-Host "`nBuilt & staged: $distDir\milayo.exe ($sizeMb MB)" -ForegroundColor Green
+        Copy-Item -Force (Join-Path $root "target\release\milayo-cli.exe") (Join-Path $distDir "milayo-cli.exe")
+        $sizeMb = [math]::Round((Get-Item (Join-Path $distDir "milayo-cli.exe")).Length / 1MB, 2)
+        Write-Host "`nBuilt & staged: $distDir\milayo-cli.exe ($sizeMb MB)" -ForegroundColor Green
     }
 } finally {
     Pop-Location

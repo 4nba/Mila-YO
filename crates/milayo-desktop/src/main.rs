@@ -13,6 +13,7 @@ use milayo_core::awg_conf::{
 use milayo_core::config::MilaConfig;
 use milayo_core::doctor::{DoctorReport, find_wintun_dll, run_doctor as core_run_doctor};
 use milayo_core::masque::MasqueServerConfig;
+use milayo_core::network_probe::{NetworkProbeOptions, NetworkProbeReport, run_network_probe};
 use milayo_core::tg_proxy::TgProxyConfig;
 #[cfg(windows)]
 use milayo_core::tun_win::{TunMode, TunWinConfig};
@@ -131,6 +132,7 @@ struct DesktopSettings {
     awg_conf_path: String,
     warp_split_domains: String,
     bypass_domains: String,
+    system_proxy: bool,
     minimize_to_tray: bool,
 }
 
@@ -160,6 +162,7 @@ impl Default for DesktopSettings {
             awg_conf_path: String::new(),
             warp_split_domains: String::new(),
             bypass_domains: String::new(),
+            system_proxy: true,
             minimize_to_tray: true,
         }
     }
@@ -178,6 +181,7 @@ struct AppRuntimeState {
     tg_listen: Option<String>,
     masque_addr: Option<String>,
     tun_summary: Option<String>,
+    system_proxy_addr: Option<String>,
     api_addr: Option<String>,
     status: Option<serde_json::Value>,
 }
@@ -231,19 +235,28 @@ impl DesktopState {
             .engine
             .as_ref()
             .and_then(|eng| serde_json::from_str::<serde_json::Value>(&eng.status_json()).ok());
-        let (socks_addr, dns_addr, tg_link, tg_listen, masque_addr, tun_summary, api_addr) =
-            match rt.endpoints.as_ref() {
-                Some(ep) => (
-                    Some(ep.socks_addr.clone()),
-                    ep.dns_addr.map(|a| a.to_string()),
-                    ep.tg_info.as_ref().map(|t| t.tg_link.clone()),
-                    ep.tg_info.as_ref().map(|t| t.listen_addr.to_string()),
-                    ep.masque_addr.map(|a| a.to_string()),
-                    ep.tun_summary.clone(),
-                    ep.api_addr.map(|a| a.to_string()),
-                ),
-                None => (None, None, None, None, None, None, None),
-            };
+        let (
+            socks_addr,
+            dns_addr,
+            tg_link,
+            tg_listen,
+            masque_addr,
+            tun_summary,
+            system_proxy_addr,
+            api_addr,
+        ) = match rt.endpoints.as_ref() {
+            Some(ep) => (
+                Some(ep.socks_addr.clone()),
+                ep.dns_addr.map(|a| a.to_string()),
+                ep.tg_info.as_ref().map(|t| t.tg_link.clone()),
+                ep.tg_info.as_ref().map(|t| t.listen_addr.to_string()),
+                ep.masque_addr.map(|a| a.to_string()),
+                ep.tun_summary.clone(),
+                ep.system_proxy_addr.clone(),
+                ep.api_addr.map(|a| a.to_string()),
+            ),
+            None => (None, None, None, None, None, None, None, None),
+        };
         AppRuntimeState {
             phase: rt.phase.clone(),
             error: rt.error.clone(),
@@ -256,6 +269,7 @@ impl DesktopState {
             tg_listen,
             masque_addr,
             tun_summary,
+            system_proxy_addr,
             api_addr,
             status,
         }
@@ -381,6 +395,8 @@ fn build_mila_config(settings: &DesktopSettings, state: &DesktopState) -> Result
         masque,
         #[cfg(windows)]
         tun,
+        #[cfg(windows)]
+        system_proxy: settings.system_proxy && settings.transport_scope != "tun",
         dpi_preset: settings.dpi_preset.clone(),
         custom_dsl,
         autopilot_enabled: settings.autopilot_enabled,
@@ -559,6 +575,28 @@ async fn run_doctor(state: State<'_, Arc<DesktopState>>) -> Result<DoctorReport,
 }
 
 #[tauri::command]
+async fn run_channel_probe(state: State<'_, Arc<DesktopState>>) -> Result<NetworkProbeReport, String> {
+    let cfg = state.settings.lock().clone();
+    let awg_conf = if cfg.awg_conf_path.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(cfg.awg_conf_path.trim()))
+    };
+    let dpi_strategy = if cfg.custom_dsl.trim().is_empty() {
+        None
+    } else {
+        Some(cfg.custom_dsl.trim().to_owned())
+    };
+    Ok(run_network_probe(NetworkProbeOptions {
+        is_mobile: cfg.dpi_preset == "mobile",
+        dpi_strategy,
+        awg_conf,
+        masque_sni: cfg.masque_sni,
+    })
+    .await)
+}
+
+#[tauri::command]
 fn save_awg_conf_text(
     state: State<'_, Arc<DesktopState>>,
     content: String,
@@ -666,7 +704,12 @@ fn open_external(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn relaunch_as_admin(app: AppHandle, auto_tun: bool) -> Result<(), String> {
+async fn relaunch_as_admin(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    auto_tun: bool,
+) -> Result<(), String> {
+    stop_engine_inner(&state).await;
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -706,6 +749,9 @@ fn relaunch_as_admin(app: AppHandle, auto_tun: bool) -> Result<(), String> {
         if rc <= 32 {
             return Err("Повышение прав отменено пользователем или заблокировано системой".to_owned());
         }
+        state
+            .quitting
+            .store(true, std::sync::atomic::Ordering::Release);
         app.exit(0);
         Ok(())
     }
@@ -767,6 +813,11 @@ fn main() {
         .init();
 
     let data_dir = resolve_data_dir();
+    #[cfg(windows)]
+    {
+        let backup = data_dir.join("sys-proxy-backup.json");
+        milayo_core::sys_proxy::WindowsSystemProxy::recover_from_backup(&backup);
+    }
     let initial_settings = load_settings_from(&data_dir.join("desktop-settings.json"));
     let auto_tun_arg = std::env::args().any(|a| a == "--auto-tun");
 
@@ -876,6 +927,7 @@ fn main() {
             test_dsl,
             get_presets,
             run_doctor,
+            run_channel_probe,
             save_awg_conf_text,
             probe_awg,
             get_logs,

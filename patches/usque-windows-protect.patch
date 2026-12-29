@@ -1,0 +1,93 @@
+diff --git a/crates/usque-masque/src/h2.rs b/crates/usque-masque/src/h2.rs
+index aec1e3b..5da8944 100644
+--- a/crates/usque-masque/src/h2.rs
++++ b/crates/usque-masque/src/h2.rs
+@@ -6,7 +6,7 @@ use crossfire::mpsc;
+ use http::{Method, Request, Uri};
+ use rustls::pki_types::ServerName;
+ use tokio::io::{AsyncRead, AsyncWrite};
+-use tokio::net::TcpStream;
++use tokio::net::TcpSocket;
+ use tokio_rustls::TlsConnector;
+ use tracing::{debug, warn};
+ 
+@@ -18,7 +18,20 @@ use crate::connect_ip::{ConnectIpSession, Transport};
+ pub async fn connect_h2(options: &crate::session::ConnectOptions) -> Result<ConnectIpSession> {
+     init_crypto();
+ 
+-    let tcp = TcpStream::connect(options.endpoint)
++    let sock = if options.endpoint.is_ipv6() {
++        TcpSocket::new_v6().context("failed to create IPv6 TCP socket")?
++    } else {
++        TcpSocket::new_v4().context("failed to create IPv4 TCP socket")?
++    };
++    #[cfg(windows)]
++    if !options.endpoint.ip().is_loopback() {
++        use std::os::windows::io::AsRawSocket;
++        if !crate::protect_win_raw_socket(sock.as_raw_socket(), options.endpoint.is_ipv6()) {
++            anyhow::bail!("Windows socket protector rejected MASQUE HTTP/2 socket");
++        }
++    }
++    let tcp = sock
++        .connect(options.endpoint)
+         .await
+         .context("TCP dial failed")?;
+ 
+diff --git a/crates/usque-masque/src/h3_quinn.rs b/crates/usque-masque/src/h3_quinn.rs
+index d232c5e..2628698 100644
+--- a/crates/usque-masque/src/h3_quinn.rs
++++ b/crates/usque-masque/src/h3_quinn.rs
+@@ -39,8 +39,19 @@ pub async fn connect_h3(options: &crate::session::ConnectOptions) -> Result<Conn
+         std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+     };
+ 
++    let std_udp = std::net::UdpSocket::bind((bind_ip, 0))
++        .context("failed to bind UDP socket for QUIC endpoint")?;
++    #[cfg(windows)]
++    if !options.endpoint.ip().is_loopback() {
++        use std::os::windows::io::AsRawSocket;
++        if !crate::protect_win_raw_socket(std_udp.as_raw_socket(), options.endpoint.is_ipv6()) {
++            anyhow::bail!("Windows socket protector rejected MASQUE HTTP/3 UDP socket");
++        }
++    }
++    let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime for QUIC"))?;
+     let mut endpoint =
+-        quinn::Endpoint::client((bind_ip, 0).into()).context("failed to create QUIC endpoint")?;
++        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, std_udp, runtime)
++            .context("failed to create QUIC endpoint")?;
+ 
+     let mut client_config = quinn::ClientConfig::new(Arc::new(
+         quinn::crypto::rustls::QuicClientConfig::try_from(Arc::clone(&options.tls_config))
+diff --git a/crates/usque-masque/src/lib.rs b/crates/usque-masque/src/lib.rs
+index 28595b2..be7840e 100644
+--- a/crates/usque-masque/src/lib.rs
++++ b/crates/usque-masque/src/lib.rs
+@@ -16,6 +16,28 @@ pub use connect_ip::ConnectIpSession;
+ pub use datagram::decrement_ttl;
+ pub use h2::{connect_h2, connect_h2_on};
+ 
++/// Optional Windows socket protector (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) invoked before connecting
++/// MASQUE TCP/UDP sockets so they bypass active Wintun default routes without looping.
++#[cfg(windows)]
++pub type WinMasqueSocketProtector = fn(u64, bool) -> bool;
++
++#[cfg(windows)]
++static WIN_SOCKET_PROTECTOR: parking_lot::RwLock<Option<WinMasqueSocketProtector>> =
++    parking_lot::RwLock::new(None);
++
++#[cfg(windows)]
++pub fn set_win_socket_protector(cb: Option<WinMasqueSocketProtector>) {
++    *WIN_SOCKET_PROTECTOR.write() = cb;
++}
++
++#[cfg(windows)]
++pub(crate) fn protect_win_raw_socket(raw_sock: u64, is_ipv6: bool) -> bool {
++    match *WIN_SOCKET_PROTECTOR.read() {
++        Some(cb) => cb(raw_sock, is_ipv6),
++        None => true,
++    }
++}
++
+ pub async fn connect_tunnel(options: &ConnectOptions) -> Result<Box<dyn PacketSession>> {
+     if options.use_http2 {
+         let session = h2::connect_h2(options).await?;
