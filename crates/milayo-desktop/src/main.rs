@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use milayo_core::masque::MasqueServerConfig;
 use milayo_core::network_probe::{NetworkProbeOptions, NetworkProbeReport, run_network_probe};
 use milayo_core::tg_proxy::TgProxyConfig;
 #[cfg(windows)]
-use milayo_core::tun_win::{TunMode, TunWinConfig};
+use milayo_core::tun_win::{TunMode, TunWinConfig, detect_conflicting_tun_adapters};
 use milayo_core::warpscout::find_warpscout_binary;
 use milayo_core::{MilaEngine, MilaRuntimeEndpoints, describe_presets};
 use parking_lot::Mutex;
@@ -31,6 +32,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 const MAX_LOG_ENTRIES: usize = 300;
+const MAX_LOG_FILE_BYTES: u64 = 1_048_576;
 
 #[derive(Debug, Clone, Serialize)]
 struct LogEntry {
@@ -42,9 +44,38 @@ struct LogEntry {
 #[derive(Clone, Default)]
 struct LogRing {
     entries: Arc<Mutex<VecDeque<LogEntry>>>,
+    log_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl LogRing {
+    fn attach_file(&self, path: PathBuf) {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > MAX_LOG_FILE_BYTES
+        {
+            let _ = std::fs::write(&path, "");
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let lines: Vec<&str> = raw.lines().collect();
+            let start = lines.len().saturating_sub(150);
+            let mut g = self.entries.lock();
+            for line in &lines[start..] {
+                if let Some((ts, rest)) = line.split_once(" [")
+                    && let Some((level, msg)) = rest.split_once("] ")
+                {
+                    if g.len() >= MAX_LOG_ENTRIES {
+                        g.pop_front();
+                    }
+                    g.push_back(LogEntry {
+                        ts: ts.to_owned(),
+                        level: level.to_owned(),
+                        message: msg.to_owned(),
+                    });
+                }
+            }
+        }
+        *self.log_path.lock() = Some(path);
+    }
+
     fn push(&self, level: String, message: String) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -53,11 +84,25 @@ impl LogRing {
         let m = (secs / 60) % 60;
         let s = secs % 60;
         let ts = format!("{h:02}:{m:02}:{s:02}");
-        let mut g = self.entries.lock();
-        if g.len() >= MAX_LOG_ENTRIES {
-            g.pop_front();
+        {
+            let mut g = self.entries.lock();
+            if g.len() >= MAX_LOG_ENTRIES {
+                g.pop_front();
+            }
+            g.push_back(LogEntry {
+                ts: ts.clone(),
+                level: level.clone(),
+                message: message.clone(),
+            });
         }
-        g.push_back(LogEntry { ts, level, message });
+        if let Some(path) = self.log_path.lock().clone()
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(f, "{ts} [{level}] {message}");
+        }
     }
 
     fn snapshot(&self) -> Vec<LogEntry> {
@@ -66,6 +111,9 @@ impl LogRing {
 
     fn clear(&self) {
         self.entries.lock().clear();
+        if let Some(path) = self.log_path.lock().clone() {
+            let _ = std::fs::write(path, "");
+        }
     }
 }
 
@@ -183,6 +231,8 @@ struct AppRuntimeState {
     tun_summary: Option<String>,
     system_proxy_addr: Option<String>,
     api_addr: Option<String>,
+    conflicting_tuns: Vec<String>,
+    log_file_path: String,
     status: Option<serde_json::Value>,
 }
 
@@ -257,6 +307,11 @@ impl DesktopState {
             ),
             None => (None, None, None, None, None, None, None, None),
         };
+        #[cfg(windows)]
+        let conflicting_tuns = detect_conflicting_tun_adapters();
+        #[cfg(not(windows))]
+        let conflicting_tuns: Vec<String> = Vec::new();
+        let log_file_path = self.data_dir.join("milayo.log").display().to_string();
         AppRuntimeState {
             phase: rt.phase.clone(),
             error: rt.error.clone(),
@@ -271,6 +326,8 @@ impl DesktopState {
             tun_summary,
             system_proxy_addr,
             api_addr,
+            conflicting_tuns,
+            log_file_path,
             status,
         }
     }
@@ -805,14 +862,21 @@ fn show_main_window(app: &AppHandle) {
 fn main() {
     milayo_core::init_crypto();
 
+    let data_dir = resolve_data_dir();
     let logs = LogRing::default();
+    logs.attach_file(data_dir.join("milayo.log"));
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(filter)
         .with(RingLogLayer { ring: logs.clone() })
         .init();
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        admin = is_process_elevated(),
+        data_dir = %data_dir.display(),
+        "Mila YO desktop started"
+    );
 
-    let data_dir = resolve_data_dir();
     #[cfg(windows)]
     {
         let backup = data_dir.join("sys-proxy-backup.json");

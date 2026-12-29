@@ -177,7 +177,10 @@ fn normalize_stale_self_snapshot(
     let is_owned_loopback = snap
         .proxy_server
         .as_deref()
-        .is_some_and(|s| s.to_ascii_lowercase().starts_with("socks=127.0.0.1:"))
+        .is_some_and(|s| {
+            let low = s.to_ascii_lowercase();
+            low.starts_with("127.0.0.1:") || low.starts_with("socks=127.0.0.1:")
+        })
         && snap.proxy_override.as_deref() == Some(DEFAULT_PROXY_OVERRIDE);
 
     if is_same_server || is_owned_loopback {
@@ -207,8 +210,9 @@ fn apply_snapshot_to_registry(snap: &ProxySnapshot) -> Result<()> {
     Ok(())
 }
 
-/// Manages Windows per-user system SOCKS5 proxy settings (`HKCU\...\Internet Settings`)
-/// without requiring Administrator rights, and restores the original settings when stopped/dropped.
+/// Manages Windows per-user system HTTP/HTTPS proxy settings (`HKCU\...\Internet Settings`)
+/// pointing at Mila YO's mixed local proxy without requiring Administrator rights,
+/// and restores the original settings when stopped/dropped.
 pub struct WindowsSystemProxy {
     active_server: String,
     previous: ProxySnapshot,
@@ -217,12 +221,14 @@ pub struct WindowsSystemProxy {
 }
 
 impl WindowsSystemProxy {
-    pub fn enable_socks5(host: &str, port: u16, backup_path: Option<PathBuf>) -> Result<Self> {
+    pub fn enable_local_proxy(host: &str, port: u16, backup_path: Option<PathBuf>) -> Result<Self> {
         let connect_host = match host.trim() {
             "" | "0.0.0.0" | "::" => "127.0.0.1",
             other => other,
         };
-        let proxy_server = format!("socks={connect_host}:{port}");
+        // Standard `host:port` (HTTP/HTTPS CONNECT) works natively in Chrome, Yandex Browser, Edge,
+        // Electron, and WinHTTP while sending full hostnames so Mila YO Smart-DNS intercepts them.
+        let proxy_server = format!("{connect_host}:{port}");
         let key = open_internet_settings(KEY_READ | KEY_WRITE)?;
 
         // If a backup exists from an earlier crash, reuse that original snapshot instead of
@@ -257,7 +263,7 @@ impl WindowsSystemProxy {
         drop(key);
         notify_wininet();
 
-        info!(%proxy_server, "Enabled Windows system SOCKS5 proxy (no UAC required)");
+        info!(%proxy_server, "Enabled Windows system HTTP/HTTPS proxy (no UAC required)");
         Ok(Self {
             active_server: proxy_server,
             previous,
@@ -325,22 +331,24 @@ mod tests {
 
     #[test]
     fn normalizes_stale_self_proxy_snapshot_to_disabled() {
-        let stale = ProxySnapshot {
-            proxy_enable: Some(1),
-            proxy_server: Some("socks=127.0.0.1:10808".to_owned()),
-            proxy_override: Some(DEFAULT_PROXY_OVERRIDE.to_owned()),
-        };
-        let cleaned = normalize_stale_self_snapshot(stale, "socks=127.0.0.1:10808");
-        assert_eq!(cleaned.proxy_enable, Some(0));
-        assert_eq!(cleaned.proxy_server, None);
-        assert_eq!(cleaned.proxy_override, None);
+        for sample in ["127.0.0.1:10808", "socks=127.0.0.1:10808"] {
+            let stale = ProxySnapshot {
+                proxy_enable: Some(1),
+                proxy_server: Some(sample.to_owned()),
+                proxy_override: Some(DEFAULT_PROXY_OVERRIDE.to_owned()),
+            };
+            let cleaned = normalize_stale_self_snapshot(stale, "127.0.0.1:10808");
+            assert_eq!(cleaned.proxy_enable, Some(0));
+            assert_eq!(cleaned.proxy_server, None);
+            assert_eq!(cleaned.proxy_override, None);
+        }
 
         let foreign = ProxySnapshot {
             proxy_enable: Some(1),
             proxy_server: Some("10.0.0.2:3128".to_owned()),
             proxy_override: Some("<local>".to_owned()),
         };
-        let kept = normalize_stale_self_snapshot(foreign.clone(), "socks=127.0.0.1:10808");
+        let kept = normalize_stale_self_snapshot(foreign.clone(), "127.0.0.1:10808");
         assert_eq!(kept, foreign);
     }
 }

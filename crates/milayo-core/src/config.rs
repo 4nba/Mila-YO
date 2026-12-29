@@ -26,8 +26,8 @@ pub struct MilaConfig {
     /// Optional Windows system-wide L3 Wintun hybrid router (requires Administrator rights).
     #[cfg(windows)]
     pub tun: Option<TunWinConfig>,
-    /// Automatically set Windows per-user system SOCKS5 proxy (HKCU Internet Settings, no UAC required)
-    /// pointing to WARP MASQUE (when active) or DPI SOCKS5, and restore on stop.
+    /// Automatically set Windows per-user system HTTP/HTTPS proxy (HKCU Internet Settings, no UAC required)
+    /// pointing to Mila YO's mixed local proxy, and restore on stop.
     #[cfg(windows)]
     pub system_proxy: bool,
     /// DPI preset name: `auto`, `home`, `mobile`, `aggressive16k`.

@@ -137,6 +137,8 @@ export interface AppRuntimeState {
   tun_summary: string | null;
   system_proxy_addr: string | null;
   api_addr: string | null;
+  conflicting_tuns: string[];
+  log_file_path: string;
   status: EngineStatusPayload | null;
 }
 

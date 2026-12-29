@@ -43,9 +43,16 @@ pub struct SmartDnsServer {
 
 impl SmartDnsServer {
     pub async fn start(bind_addr: SocketAddr, config: SmartDnsConfig) -> io::Result<Self> {
+        let resolver = Arc::new(SmartDnsResolver::new(config));
+        Self::start_with_resolver(bind_addr, resolver).await
+    }
+
+    pub async fn start_with_resolver(
+        bind_addr: SocketAddr,
+        resolver: Arc<SmartDnsResolver>,
+    ) -> io::Result<Self> {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let actual_addr = socket.local_addr()?;
-        let resolver = Arc::new(SmartDnsResolver::new(config));
         let metrics = Arc::new(LocalDnsMetrics::default());
         let running = Arc::new(AtomicBool::new(true));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

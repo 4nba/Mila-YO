@@ -4,6 +4,7 @@ pub mod config;
 pub mod dns_server;
 pub mod doctor;
 pub mod masque;
+pub mod mixed_proxy;
 pub mod network_probe;
 #[cfg(windows)]
 pub mod sys_proxy;
@@ -12,7 +13,7 @@ pub mod tg_proxy;
 pub mod tun_win;
 pub mod warpscout;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,7 +24,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use vela_autopilot::AutopilotController;
-use vela_dns::SmartDnsConfig;
+use vela_dns::{SmartDnsConfig, SmartDnsResolver};
 use vela_dpi::{
     DpiProfilePreset, DpiProxyController, DpiUserOverrides, set_dpi_user_overrides,
 };
@@ -32,6 +33,7 @@ use crate::api::ControlApiServer;
 use crate::config::MilaConfig;
 use crate::dns_server::SmartDnsServer;
 use crate::masque::MasqueSocksServer;
+use crate::mixed_proxy::{MixedProxyServer, MixedSmartDns};
 #[cfg(windows)]
 use crate::sys_proxy::WindowsSystemProxy;
 use crate::tg_proxy::{TgProxyInfo, TgWsProxyServer};
@@ -55,7 +57,9 @@ pub struct MilaEngine {
     autopilot_enabled: AtomicBool,
     last_autopilot_json: Mutex<String>,
     dns_config: Mutex<SmartDnsConfig>,
+    dns_resolver: Arc<SmartDnsResolver>,
     dns_server: Mutex<Option<Arc<SmartDnsServer>>>,
+    mixed_proxy: Mutex<Option<MixedProxyServer>>,
     tg_server: Mutex<Option<TgWsProxyServer>>,
     masque_server: Mutex<Option<MasqueSocksServer>>,
     #[cfg(windows)]
@@ -82,6 +86,7 @@ impl MilaEngine {
         let dpi = Arc::new(DpiProxyController::new());
         let autopilot = Arc::new(AutopilotController::new());
         autopilot.update_dns_config(smart_dns_cfg.clone());
+        let dns_resolver = Arc::new(SmartDnsResolver::new(smart_dns_cfg.clone()));
 
         let engine = Arc::new(Self {
             autopilot_enabled: AtomicBool::new(
@@ -93,7 +98,9 @@ impl MilaEngine {
             autopilot: Mutex::new(Some(Arc::clone(&autopilot))),
             last_autopilot_json: Mutex::new("{\"state\":\"idle\"}".to_owned()),
             dns_config: Mutex::new(smart_dns_cfg),
+            dns_resolver,
             dns_server: Mutex::new(None),
+            mixed_proxy: Mutex::new(None),
             tg_server: Mutex::new(None),
             masque_server: Mutex::new(None),
             #[cfg(windows)]
@@ -163,9 +170,7 @@ impl MilaEngine {
                     cfg.verified_youtube_proxy_v4 = proxy_ip;
                     let updated = cfg.clone();
                     drop(cfg);
-                    if let Some(dns) = eng.dns_server.lock().as_ref() {
-                        dns.update_config(updated);
-                    }
+                    eng.dns_resolver.update_config(updated);
                     #[cfg(windows)]
                     if let Some(tun) = eng.tun_runtime.lock().as_ref() {
                         let _ = tun.context().set_verified_youtube_proxy_v4(proxy_ip);
@@ -236,26 +241,25 @@ impl MilaEngine {
         let preset = self.config.resolve_preset();
         let is_mobile = self.config.is_mobile_profile();
 
+        // 1. Start internal `vela-dpi` SOCKS5 on an ephemeral loopback port; the public
+        //    mixed proxy (HTTP CONNECT + HTTP + SOCKS5 + SOCKS4a + Smart-DNS) fronts it.
         let dpi_ref = Arc::clone(&self.dpi);
-        let bind_host = self.config.socks_bind_host.clone();
-        let preferred_port = self.config.socks_port;
-        let socks_port = tokio::task::spawn_blocking(move || {
-            dpi_ref.start(&bind_host, preferred_port, preset, is_mobile)
+        let dpi_internal_port = tokio::task::spawn_blocking(move || {
+            dpi_ref.start("127.0.0.1", 0, preset, is_mobile)
         })
         .await
         .context("DPI proxy start task panicked")?
-        .context("failed to start Vela DPI SOCKS5 proxy")?;
+        .context("failed to start internal Vela DPI SOCKS5 server")?;
+        let dpi_internal_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dpi_internal_port);
         info!(
-            host = %self.config.socks_bind_host,
-            port = socks_port,
+            %dpi_internal_addr,
             preset = preset.as_str(),
-            "Vela DPI SOCKS5 server started"
+            "Internal Vela DPI SOCKS5 engine started"
         );
 
         let dns_addr = if let Some(bind_addr) = self.config.dns_bind_addr {
-            let cfg = self.dns_config.lock().clone();
             let srv = Arc::new(
-                SmartDnsServer::start(bind_addr, cfg)
+                SmartDnsServer::start_with_resolver(bind_addr, Arc::clone(&self.dns_resolver))
                     .await
                     .with_context(|| format!("failed to start Smart-DNS server on {bind_addr}"))?,
             );
@@ -280,16 +284,12 @@ impl MilaEngine {
                     .as_deref()
                     .is_some_and(|a| a.contains("--outbound-proxy"));
                 if !has_outbound {
-                    let outbound_host = match self.config.socks_bind_host.trim() {
-                        "" | "0.0.0.0" | "::" => "127.0.0.1",
-                        other => other,
-                    };
                     let mut extra = tg_cfg.extra_args.unwrap_or_default();
                     if !extra.is_empty() {
                         extra.push(' ');
                     }
                     extra.push_str(&format!(
-                        "--outbound-proxy socks5://{outbound_host}:{socks_port}"
+                        "--outbound-proxy socks5://127.0.0.1:{dpi_internal_port}"
                     ));
                     tg_cfg.extra_args = Some(extra);
                 }
@@ -314,6 +314,42 @@ impl MilaEngine {
         } else {
             None
         };
+
+        // Start unified HTTP CONNECT + HTTP + SOCKS5 + SOCKS4a frontend on `socks_bind_host:socks_port`.
+        // In Local MASQUE mode it fronts WARP MASQUE so Windows browsers can use HTTP CONNECT directly;
+        // otherwise it resolves domains through Smart-DNS (AI Smart-DNS + YouTube EU DoH) and forwards to `vela-dpi`.
+        let use_masque_upstream = {
+            #[cfg(windows)]
+            {
+                masque_addr.is_some() && self.config.tun.is_none()
+            }
+            #[cfg(not(windows))]
+            {
+                masque_addr.is_some()
+            }
+        };
+        let (mixed_upstream, mixed_dns) = if use_masque_upstream {
+            (masque_addr.expect("masque_addr checked"), None)
+        } else {
+            (
+                dpi_internal_addr,
+                Some(MixedSmartDns {
+                    resolver: Arc::clone(&self.dns_resolver),
+                    direct_ai_bypass: self.config.ai_smart_dns,
+                    direct_game_bypass: self.config.game_smart_dns,
+                }),
+            )
+        };
+        let mixed_srv = MixedProxyServer::start(
+            &self.config.socks_bind_host,
+            self.config.socks_port,
+            mixed_upstream,
+            mixed_dns,
+        )
+        .await
+        .context("failed to start unified local HTTP/SOCKS5 proxy")?;
+        let mixed_bind_addr = mixed_srv.bind_addr();
+        *self.mixed_proxy.lock() = Some(mixed_srv);
 
         #[cfg(windows)]
         let tun_summary = if let Some(tun_cfg) = self.config.tun.as_ref() {
@@ -353,18 +389,17 @@ impl MilaEngine {
 
         #[cfg(windows)]
         let system_proxy_addr = if self.config.system_proxy && self.config.tun.is_none() {
-            let (proxy_host, proxy_port) = if let Some(m) = masque_addr {
-                (m.ip().to_string(), m.port())
-            } else {
-                (self.config.socks_bind_host.clone(), socks_port)
-            };
             let backup_path = self
                 .config
                 .store_path
                 .parent()
                 .map(|p| p.join("sys-proxy-backup.json"));
-            let guard = WindowsSystemProxy::enable_socks5(&proxy_host, proxy_port, backup_path)
-                .context("failed to enable Windows system SOCKS5 proxy")?;
+            let guard = WindowsSystemProxy::enable_local_proxy(
+                &self.config.socks_bind_host,
+                mixed_bind_addr.port(),
+                backup_path,
+            )
+            .context("failed to enable Windows system HTTP/HTTPS proxy")?;
             let active = guard.active_server().to_owned();
             *self.sys_proxy.lock() = Some(guard);
             Some(active)
@@ -416,7 +451,7 @@ impl MilaEngine {
         };
 
         Ok(MilaRuntimeEndpoints {
-            socks_addr: format!("{}:{}", self.config.socks_bind_host, socks_port),
+            socks_addr: mixed_bind_addr.to_string(),
             dns_addr,
             tg_info,
             masque_addr,
@@ -603,6 +638,10 @@ impl MilaEngine {
             if let Some(tun) = tun {
                 tun.stop().await;
             }
+        }
+        let mixed = self.mixed_proxy.lock().take();
+        if let Some(mixed) = mixed {
+            mixed.stop().await;
         }
         let masque = self.masque_server.lock().take();
         if let Some(masque) = masque {

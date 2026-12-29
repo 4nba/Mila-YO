@@ -89,7 +89,7 @@ struct RunArgs {
     /// Extra comma-separated domains bypassed directly without WARP in TUN mode
     #[arg(long, value_delimiter = ',')]
     bypass_domains: Vec<String>,
-    /// Automatically configure Windows per-user system SOCKS5 proxy (no UAC needed, restores on exit)
+    /// Automatically configure Windows per-user system HTTP/HTTPS proxy (no UAC needed, restores on exit)
     #[arg(long)]
     system_proxy: bool,
     /// Local HTTP JSON Control API listen address (pass "off" to disable)
@@ -366,7 +366,10 @@ async fn main() -> Result<()> {
             let engine = MilaEngine::new(cfg);
             let endpoints = engine.start().await?;
             println!("Mila YO running:");
-            println!("  SOCKS5 DPI : socks5://{}", endpoints.socks_addr);
+            println!(
+                "  Local Proxy: http://{} (HTTP/SOCKS5/SOCKS4a)",
+                endpoints.socks_addr
+            );
             if let Some(d) = endpoints.dns_addr {
                 println!("  Smart-DNS  : udp://{d}");
             }

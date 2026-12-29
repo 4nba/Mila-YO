@@ -109,6 +109,8 @@ export default function App() {
     tun_summary: null,
     system_proxy_addr: null,
     api_addr: null,
+    conflicting_tuns: [],
+    log_file_path: "",
     status: null,
   });
   const [presets, setPresets] = useState<PresetItem[]>([]);
@@ -431,7 +433,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Mila YO</div>
-            <div className="brand-sub">v0.3.0 · MIT</div>
+            <div className="brand-sub">v0.3.1 · MIT</div>
           </div>
         </div>
 
@@ -636,6 +638,16 @@ export default function App() {
                 </div>
               )}
 
+              {settings.transport_scope === "tun" && runtime.conflicting_tuns.length > 0 && (
+                <div className="banner warn">
+                  <span>
+                    Активен другой VPN-туннель:{" "}
+                    <strong>{runtime.conflicting_tuns.join(", ")}</strong>. Отключите его TUN-режим,
+                    чтобы маршруты не конфликтовали с Mila YO.
+                  </span>
+                </div>
+              )}
+
               <section className="card">
                 <div className="card-header">
                   <div>
@@ -763,9 +775,9 @@ export default function App() {
 
                 <div className="endpoints-grid">
                   <div className="endpoint-box">
-                    <span className="endpoint-label">SOCKS5 DPI</span>
+                    <span className="endpoint-label">HTTP / SOCKS5 прокси</span>
                     <span className="endpoint-value mono">
-                      {runtime.socks_addr ? `socks5://${runtime.socks_addr}` : "Не запущен"}
+                      {runtime.socks_addr ? `http://${runtime.socks_addr}` : "Не запущен"}
                     </span>
                     <div className="endpoint-actions">
                       <button
@@ -774,7 +786,7 @@ export default function App() {
                         disabled={!runtime.socks_addr}
                         onClick={() =>
                           runtime.socks_addr &&
-                          void handleCopy(`socks5://${runtime.socks_addr}`, "SOCKS5 DPI")
+                          void handleCopy(`http://${runtime.socks_addr}`, "HTTP / SOCKS5 прокси")
                         }
                       >
                         Копировать
@@ -1390,7 +1402,12 @@ export default function App() {
 
               <section className="card">
                 <div className="card-header">
-                  <h2 className="card-title">Живой журнал ядра ({logs.length})</h2>
+                  <div>
+                    <h2 className="card-title">Живой журнал ядра ({logs.length})</h2>
+                    {runtime.log_file_path && (
+                      <div className="card-sub mono">{runtime.log_file_path}</div>
+                    )}
+                  </div>
                   <div className="row-actions">
                     <button
                       type="button"
