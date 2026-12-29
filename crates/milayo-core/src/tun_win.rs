@@ -1142,9 +1142,44 @@ mod tests {
 
     #[test]
     fn detects_physical_interface_and_skips_virtual_vpn_tunnels() {
+        let synthetic = |alias: &str, description: &str| InterfaceMeta {
+            alias: alias.to_owned(),
+            description: description.to_owned(),
+            if_type: IF_TYPE_ETHERNET_CSMACD,
+            oper_up: true,
+        };
+        assert!(is_virtual_or_vpn_interface(&synthetic(
+            "MilaYO",
+            "Wintun Userspace Tunnel"
+        )));
+        assert!(is_virtual_or_vpn_interface(&synthetic(
+            "Meta",
+            "Meta Tunnel"
+        )));
+        assert!(is_virtual_or_vpn_interface(&synthetic(
+            "Ethernet 3",
+            "Microsoft Hyper-V Network Adapter #3"
+        )));
+        assert!(!is_virtual_or_vpn_interface(&synthetic(
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller"
+        )));
+
+        // Virtualized CI runners (Hyper-V) have no non-virtual default-route uplink; there the
+        // detector intentionally falls back to the best route while still preferring a real NIC
+        // on physical hosts.
+        let has_physical_uplink = read_ipv4_forward_rows().into_iter().any(|row| {
+            row.dwForwardDest == 0
+                && row.dwForwardMask == 0
+                && row.dwForwardIfIndex != 0
+                && query_interface_meta(row.dwForwardIfIndex)
+                    .is_some_and(|meta| meta.oper_up && !is_virtual_or_vpn_interface(&meta))
+        });
         let idx = detect_physical_if_index().expect("active Windows host uplink interface");
         assert!(idx > 0);
-        if let Some(meta) = query_interface_meta(idx) {
+        let meta = query_interface_meta(idx).expect("detected interface metadata");
+        assert!(meta.oper_up, "detected interface should be operational");
+        if has_physical_uplink {
             assert!(
                 !is_virtual_or_vpn_interface(&meta),
                 "expected physical uplink, got {} ({})",
