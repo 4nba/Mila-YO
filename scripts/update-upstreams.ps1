@@ -45,9 +45,16 @@ foreach ($r in $pins.repos) {
 
 function Invoke-Git {
     param([string]$RepoPath, [Parameter(ValueFromRemainingArguments = $true)][string[]]$GitArgs)
-    $out = & git -C $RepoPath @GitArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "git -C $RepoPath $($GitArgs -join ' ') failed: $out"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & git -C $RepoPath @GitArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        throw "git -C $RepoPath $($GitArgs -join ' ') failed: $($out -join [Environment]::NewLine)"
     }
     return $out
 }
@@ -64,7 +71,7 @@ function Ensure-UpstreamAtPin {
         Write-Host "[$($Repo.Name)] cloning $($Repo.Url)..." -ForegroundColor Cyan
         if (Test-Path $Repo.Path) { Remove-Item -Recurse -Force $Repo.Path }
         New-Item -ItemType Directory -Force -Path $Repo.Path | Out-Null
-        Invoke-Git $Repo.Path "init" "quiet" | Out-Null
+        Invoke-Git $Repo.Path "init" "--quiet" | Out-Null
         Invoke-Git $Repo.Path "remote" "add" "origin" $Repo.Url | Out-Null
     } else {
         $origin = (Invoke-Git $Repo.Path "remote" "get-url" "origin" | Select-Object -First 1).ToString().Trim()
