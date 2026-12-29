@@ -1,7 +1,7 @@
 diff --git a/rust-core/crates/vela-dns/src/lib.rs b/rust-core/crates/vela-dns/src/lib.rs
 --- a/rust-core/crates/vela-dns/src/lib.rs
 +++ b/rust-core/crates/vela-dns/src/lib.rs
-@@ -484,13 +484,10 @@
+@@ -484,13 +484,10 @@ mod tests {
      }
  
      #[test]
@@ -21,7 +21,18 @@ diff --git a/rust-core/crates/vela-dns/src/lib.rs b/rust-core/crates/vela-dns/sr
 diff --git a/rust-core/crates/vela-dns/src/resolver.rs b/rust-core/crates/vela-dns/src/resolver.rs
 --- a/rust-core/crates/vela-dns/src/resolver.rs
 +++ b/rust-core/crates/vela-dns/src/resolver.rs
-@@ -224,8 +224,8 @@
+@@ -66,10 +66,6 @@ const MAGICDNS_DOT: &[DotEndpoint] = &[
+ const BEZMEZHAU_DOT: &[DotEndpoint] = &[
+     DotEndpoint { host: "dns.bezmezhau.com", ip: Ipv4Addr::new(143, 20, 64, 55), port: 853 },
+ ];
+-const COMSS_DOT: &[DotEndpoint] = &[
+-    DotEndpoint { host: "dns.comss.one", ip: Ipv4Addr::new(91, 107, 124, 176), port: 853 },
+-    DotEndpoint { host: "dns.comss.one", ip: Ipv4Addr::new(45, 8, 146, 108), port: 853 },
+-];
+ const NULLSPROXY_FALLBACK_IPS: &[Ipv4Addr] = &[
+     Ipv4Addr::new(45, 139, 239, 56),
+     Ipv4Addr::new(45, 139, 239, 54),
+@@ -224,8 +220,8 @@ impl Default for SmartDnsConfig {
      fn default() -> Self {
          Self {
              ai_split_enabled: true,
@@ -32,37 +43,68 @@ diff --git a/rust-core/crates/vela-dns/src/resolver.rs b/rust-core/crates/vela-d
              game_dns_enabled: true,
              warp_dns_preset: "auto".into(),
              fallback_udp_ip: "1.1.1.1".into(),
-@@ -503,6 +503,10 @@
-                 &format!("vela-dns: AI SNI-proxy {ip} marked dead for 5m; failing over"),
-             );
+@@ -505,6 +501,10 @@ impl SmartDnsResolver {
          }
-+    }
-+
-+    pub fn ai_split_enabled(&self) -> bool {
-+        self.config.read().ai_split_enabled
      }
  
++    pub fn ai_split_enabled(&self) -> bool {
++        self.config.read().ai_split_enabled
++    }
++
      pub fn is_ai_proxy_marked_dead(&self, ip: Ipv4Addr) -> bool {
-@@ -1360,17 +1364,18 @@
+         let now = Instant::now();
+         let mut guard = self.ai_proxy_health.lock();
+@@ -1337,10 +1337,7 @@ impl SmartDnsResolver {
+         bootstrap_v4: &[Ipv4Addr],
+         is_mobile: bool,
+     ) -> io::Result<(Vec<u8>, bool)> {
+-        let is_auto = clean_ai_sni.is_empty()
+-            || clean_ai_sni.eq_ignore_ascii_case("auto")
+-            || clean_ai_sni.eq_ignore_ascii_case("dns.malw.link")
+-            || clean_ai_sni.eq_ignore_ascii_case("d.webshiftvpn.ru");
++        let is_auto = clean_ai_sni.is_empty() || clean_ai_sni.eq_ignore_ascii_case("auto");
+ 
+         if !is_auto
+             && let Ok(resp) = self
+@@ -1360,8 +1357,16 @@ impl SmartDnsResolver {
              return Ok((resp, true));
          }
  
 -        // Strict webshift-first priority: backups only fire when d.webshiftvpn.ru fails.
 -        // Live verified backups: magicdns (DoT) -> wlrus / zapret.moe (DoH) -> comss (last resort).
 +        // MagicDNS-first priority (avoids shared webshift IP Google /sorry 429s while keeping
-+        // webshift as immediate fallback). Live verified order:
-+        // magicdns (DoT) -> webshift (DoT) -> wlrus / zapret.moe (DoH) -> comss (last resort).
-         if let Some(resp) = self
--            .query_dot_pool_validated(query_pkt, qtype, WEBSHIFT_DOT, is_mobile)
++        // webshift and bezmezhau as immediate DoT fallbacks). Live verified order:
++        // magicdns (DoT) -> webshift (DoT) -> bezmezhau (DoT) -> wlrus / zapret.moe (DoH).
++        if let Some(resp) = self
 +            .query_dot_pool_validated(query_pkt, qtype, MAGICDNS_DOT, is_mobile)
++            .await
++        {
++            return Ok((resp, true));
++        }
++
+         if let Some(resp) = self
+             .query_dot_pool_validated(query_pkt, qtype, WEBSHIFT_DOT, is_mobile)
              .await
-         {
-             return Ok((resp, true));
+@@ -1370,7 +1375,7 @@ impl SmartDnsResolver {
          }
  
          if let Some(resp) = self
 -            .query_dot_pool_validated(query_pkt, qtype, MAGICDNS_DOT, is_mobile)
-+            .query_dot_pool_validated(query_pkt, qtype, WEBSHIFT_DOT, is_mobile)
++            .query_dot_pool_validated(query_pkt, qtype, BEZMEZHAU_DOT, is_mobile)
              .await
          {
              return Ok((resp, true));
+@@ -1395,13 +1400,6 @@ impl SmartDnsResolver {
+             }
+         }
+ 
+-        if let Some(resp) = self
+-            .query_dot_pool_validated(query_pkt, qtype, COMSS_DOT, is_mobile)
+-            .await
+-        {
+-            return Ok((resp, true));
+-        }
+-
+         let fallback = self
+             .query_doh_pool_with_race(query_pkt, "auto", "", false, is_mobile)
+             .await?;

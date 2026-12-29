@@ -60,12 +60,10 @@ const DNS_PROVIDERS: { id: string; label: string }[] = [
   { id: "auto", label: "Auto (встроенный набор)" },
   { id: "adguard", label: "AdGuard DNS" },
   { id: "yandex", label: "Яндекс DNS" },
-  { id: "comss", label: "Comss DNS" },
   { id: "cloudflare", label: "Cloudflare 1.1.1.1" },
   { id: "quad9", label: "Quad9" },
   { id: "google", label: "Google Public DNS" },
-  { id: "malw", label: "Malw (Anti-malware)" },
-  { id: "xbox", label: "Xbox DNS" },
+  { id: "malw", label: "Malw (dns.malw.link)" },
   { id: "astracat", label: "AstraCat DNS" },
   { id: "custom", label: "Свой DoH URL (HTTPS)" },
 ];
@@ -612,7 +610,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Mila YO</div>
-            <div className="brand-sub">v0.5.2 · MIT</div>
+            <div className="brand-sub">v0.5.3 · MIT</div>
           </div>
         </div>
 
@@ -1616,7 +1614,7 @@ export default function App() {
                       className="input mono"
                       value={settings.ai_dot_sni}
                       onChange={(e) => void updateSettings({ ai_dot_sni: e.target.value })}
-                      placeholder="auto (dns.magicdns.ru → d.webshiftvpn.ru)"
+                      placeholder="auto (dns.magicdns.ru → d.webshiftvpn.ru → dns.bezmezhau.com)"
                     />
                   </div>
                   <div className="field">

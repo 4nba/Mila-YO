@@ -201,7 +201,7 @@ function Ensure-VelaAiDnsMagicDnsFirstPatch {
     }
     $resRs = Join-Path $velaRoot "rust-core\crates\vela-dns\src\resolver.rs"
     $resContent = Get-Content -Raw -Encoding UTF8 $resRs
-    if ($resContent -match "MagicDNS-first priority") {
+    if ($resContent -match "bezmezhau \(DoT\)") {
         Write-Host "  [VelaMirel] AI DNS MagicDNS-first cascade patch already applied." -ForegroundColor Green
         return
     }
@@ -209,6 +209,25 @@ function Ensure-VelaAiDnsMagicDnsFirstPatch {
     git -C $velaRoot apply --whitespace=nowarn $patchFile
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to apply patches/vela-ai-dns-magicdns-first.patch to VelaMirel"
+    }
+}
+
+function Ensure-VelaAiDomainsExpandPatch {
+    $velaRoot = Join-Path $upstreamDir "VelaMirel"
+    $patchFile = Join-Path $patchesDir "vela-ai-domains-expand.patch"
+    if (-not (Test-Path $patchFile)) {
+        throw "Missing required patch file: $patchFile"
+    }
+    $libRs = Join-Path $velaRoot "rust-core\crates\vela-dns\src\lib.rs"
+    $libContent = Get-Content -Raw -Encoding UTF8 $libRs
+    if ($libContent -match "cloudcode-pa\.googleapis\.com") {
+        Write-Host "  [VelaMirel] AI Smart-DNS domain expansion patch already applied." -ForegroundColor Green
+        return
+    }
+    Write-Host "  Applying patches/vela-ai-domains-expand.patch to upstream/VelaMirel..." -ForegroundColor Yellow
+    git -C $velaRoot apply --whitespace=nowarn $patchFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply patches/vela-ai-domains-expand.patch to VelaMirel"
     }
 }
 
@@ -258,6 +277,7 @@ Ensure-UsqueWindowsProtectPatch
 Ensure-UsqueH2FlowControlPatch
 Ensure-VelaWindowsProtectPatch
 Ensure-VelaAiDnsMagicDnsFirstPatch
+Ensure-VelaAiDomainsExpandPatch
 Ensure-VelaTunAiSniFallbackPatch
 
 if ($PrepareOnly) {

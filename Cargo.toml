@@ -14,7 +14,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "MIT"
 description = "Mila YO — Windows/Desktop clean-room anti-censorship suite powered by VelaMirel, usque-rs, and tg-ws-proxy-rs"

@@ -125,13 +125,13 @@ struct RunArgs {
     /// Path to persistent Autopilot triplet store
     #[arg(long, default_value = "data/autopilot-triplets.tsv")]
     store: PathBuf,
-    /// Smart-DNS DoH provider: auto | adguard | yandex | comss | cloudflare | quad9 | google | malw | xbox | astracat | custom
+    /// Smart-DNS DoH provider: auto | adguard | yandex | cloudflare | quad9 | google | malw | astracat | custom
     #[arg(long, default_value = "auto")]
     dns_provider: String,
     /// Custom DoH URL (when --dns-provider custom)
     #[arg(long, default_value = "")]
     custom_doh_url: String,
-    /// AI Smart-DNS DoT SNI front (empty/"auto" = dns.magicdns.ru -> d.webshiftvpn.ru -> backups)
+    /// AI Smart-DNS DoT SNI front (empty/"auto" = dns.magicdns.ru -> d.webshiftvpn.ru -> dns.bezmezhau.com -> backups)
     #[arg(long, default_value = "")]
     ai_dot_sni: String,
     /// Fallback plain-UDP DNS IP (empty = built-in 1.1.1.1)
