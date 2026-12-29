@@ -10,5 +10,5 @@ if %errorlevel% neq 0 (
 echo Starting Mila YO in system-wide L3 Hybrid TUN mode...
 echo Press Ctrl+C to stop and automatically restore Windows routes.
 echo.
-milayo.exe run --tun --tun-mode hybrid %*
+milayo-cli.exe run --tun --tun-mode hybrid %*
 pause

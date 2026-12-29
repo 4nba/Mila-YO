@@ -9,6 +9,10 @@ description = "Mila YO native desktop application (Tauri 2 + embedded milayo-cor
 name = "MilaYO"
 path = "src/main.rs"
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -7,5 +7,5 @@ echo   Smart-DNS  : 127.0.0.1:1053
 echo   TG WS Proxy: 127.0.0.1:1443
 echo   Control API: 127.0.0.1:17890 (/status)
 echo.
-milayo.exe run %*
+milayo-cli.exe run %*
 pause

@@ -393,7 +393,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Mila YO</div>
-            <div className="brand-sub">v0.2.0 · MIT</div>
+            <div className="brand-sub">v0.2.1 · MIT</div>
           </div>
         </div>
 

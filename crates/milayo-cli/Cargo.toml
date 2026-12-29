@@ -6,7 +6,7 @@ license.workspace = true
 description = "Mila YO desktop CLI daemon and network diagnostic toolkit"
 
 [[bin]]
-name = "milayo"
+name = "milayo-cli"
 path = "src/main.rs"
 
 [dependencies]

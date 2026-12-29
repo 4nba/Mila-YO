@@ -11,7 +11,7 @@ Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, ze
 
 ## Install on Another PC (No Rust / No Build Needed)
 
-1. Download **`milayo-v0.2.0-windows-x86_64.zip`** from **GitHub Releases** and extract it to any folder (for example, `C:\MilaYO\`).
+1. Download **`milayo-v0.2.1-windows-x86_64.zip`** from **GitHub Releases** and extract it to any folder (for example, `C:\MilaYO\`).
 2. **Run `MilaYO.exe`** (native window + system tray, no console window):
    - **Local Proxy mode (default, no Administrator rights):** click **Подключить** — starts SOCKS5 DPI (`127.0.0.1:10808`), Smart-DNS (`127.0.0.1:1053`), and Telegram WS (`127.0.0.1:1443`) with 1-click copy / **Открыть TG** buttons.
    - **System-wide L3 Hybrid mode (all apps automatically):** place signed 64-bit **`wintun.dll`** (from `wintun.net` or an existing WireGuard / AmneziaVPN / Tailscale install) next to `MilaYO.exe`, switch to **Системный TUN (весь ПК)**, and click **Перезапустить от имени администратора**.
@@ -19,7 +19,7 @@ Clean-room Windows / Desktop anti-censorship suite (**100% MIT open-source**, ze
 
 ---
 
-## CLI Quick Reference (`milayo.exe`)
+## CLI Quick Reference (`milayo-cli.exe`)
 
 ```powershell
 # Self-diagnostics (checks wintun.dll, warpscout, and live out-of-the-box Smart-DNS)

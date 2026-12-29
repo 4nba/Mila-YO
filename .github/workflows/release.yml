@@ -49,7 +49,7 @@ jobs:
           cargo clippy -p milayo-core -p milayo-cli -p milayo-desktop --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release binaries (MilaYO.exe + milayo.exe)
+      - name: Build release binaries (MilaYO.exe + milayo-cli.exe)
         shell: pwsh
         run: cargo build --release -p milayo-desktop -p milayo-cli
 
@@ -60,7 +60,7 @@ jobs:
           $stage = "release-stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/MilaYO.exe" "$stage/MilaYO.exe"
-          Copy-Item "target/release/milayo.exe" "$stage/milayo.exe"
+          Copy-Item "target/release/milayo-cli.exe" "$stage/milayo-cli.exe"
           Copy-Item "README.md" "$stage/README.md"
           Copy-Item "LICENSE" "$stage/LICENSE"
           Copy-Item "scripts/start-milayo.cmd" "$stage/start-milayo.cmd"
