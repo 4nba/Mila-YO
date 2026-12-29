@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "comment": "Pinned upstream commits built into Mila YO releases. Update deliberately (bump SHA, run update-upstreams.ps1, clippy/tests) — never track floating branches in CI.",
+  "repos": [
+    {
+      "name": "VelaMirel",
+      "url": "https://github.com/FershAni/VelaMirel.git",
+      "sha": "f51b74525cf0c660856e671107f0867c8fbd2f4d"
+    },
+    {
+      "name": "usque-rs",
+      "url": "https://github.com/FireMasterK/usque-rs.git",
+      "sha": "f1e17bbaaa9fb9ecca7b145421e977afc25c8de0"
+    },
+    {
+      "name": "tg-ws-proxy-rs",
+      "url": "https://github.com/valnesfjord/tg-ws-proxy-rs.git",
+      "sha": "fb764f716504a876b72adb38abd7bacbc117c590"
+    }
+  ]
+}

@@ -1,0 +1,74 @@
+diff --git a/rust-core/crates/vela-tun/src/tcp_stack.rs b/rust-core/crates/vela-tun/src/tcp_stack.rs
+--- a/rust-core/crates/vela-tun/src/tcp_stack.rs
++++ b/rust-core/crates/vela-tun/src/tcp_stack.rs
+@@ -2090,6 +2090,70 @@
+             abort_on_eof,
+         )
+         .await;
++    }
++
++    // AI domains resolved by a browser's own DoH (bypassing the TUN Smart-DNS) connect straight
++    // to real Google/AI IPs. Detect them by SNI and relay the flow through a verified AI SNI-proxy
++    // IP returned by Smart-DNS (`ai_proxy_ips`), so they still exit from a non-RU country.
++    if !is_bypass_site
++        && ctx.dns_resolver.ai_split_enabled()
++        && let Some(sni) = initial_sni_peek
++        && vela_dns::is_ai_geo_restricted_domain(sni)
++        && dst_addr.port() == 443
++    {
++        let ai_ips = ctx.dns_resolver.resolve_ipv4_addrs(sni).await;
++        if let Some(proxy_ip) = ai_ips.into_iter().find(|ip| {
++            ctx.dns_resolver.ai_proxy_ips.contains(*ip)
++                && !ctx.dns_resolver.is_ai_proxy_marked_dead(*ip)
++                && IpAddr::V4(*ip) != dst_addr.ip()
++        }) {
++            let proxy_addr = SocketAddr::new(IpAddr::V4(proxy_ip), 443);
++            let is_mobile = ctx.router_cfg.read().is_mobile;
++            match connect_protected_tcp(
++                proxy_addr,
++                Duration::from_secs(4),
++                ConnectedSocketOptions {
++                    is_mobile,
++                    apply_window_clamp_443: false,
++                    apply_drop_sack_cbpf: false,
++                    tiny_mss_443: false,
++                    ..ConnectedSocketOptions::default()
++                },
++            )
++            .await
++            {
++                Ok(mut upstream) => {
++                    if !initial_burst.is_empty() {
++                        upstream.write_all(&initial_burst).await?;
++                        upstream.flush().await?;
++                    }
++                    return bridge_channels_and_tcp(
++                        &mut up_rx,
++                        down_tx,
++                        &mut upstream,
++                        &ctx.dpi_telemetry,
++                        wakeup,
++                        0,
++                        TlsRecordFraming::new(),
++                        None,
++                        false,
++                        abort_on_eof,
++                    )
++                    .await;
++                }
++                Err(err) => {
++                    ctx.dns_resolver.mark_ai_proxy_dead(proxy_ip);
++                    if tun_should_log(&LAST_TUN_FLOW_ERR_MS, 3_000) {
++                        emit_log(
++                            2,
++                            &format!(
++                                "vela-tun: AI SNI-proxy fallback {proxy_addr} for {sni} failed ({err}); evicted from cache"
++                            ),
++                        );
++                    }
++                }
++            }
++        }
+     }
+ 
+     // SNI-assisted instant learning for user-configured "via WARP" domains whose IP was cached before adding.

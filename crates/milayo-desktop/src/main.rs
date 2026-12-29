@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use milayo_core::awg_conf::{
-    build_warp_config_from_identity, parse_awg_conf_file, parse_awg_conf_str,
-    resolve_awg_endpoints,
+    build_warp_config_from_identity, parse_awg_conf_file, parse_awg_conf_str, resolve_awg_endpoints,
 };
-use milayo_core::config::MilaConfig;
+use milayo_core::config::{MilaConfig, ProxyAuth};
 use milayo_core::doctor::{DoctorReport, find_wintun_dll, run_doctor as core_run_doctor};
 use milayo_core::masque::MasqueServerConfig;
 use milayo_core::network_probe::{NetworkProbeOptions, NetworkProbeReport, run_network_probe};
@@ -77,13 +76,11 @@ impl LogRing {
     }
 
     fn push(&self, level: String, message: String) {
+        let message = sanitize_log_message(&message);
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let h = (secs / 3600) % 24;
-        let m = (secs / 60) % 60;
-        let s = secs % 60;
-        let ts = format!("{h:02}:{m:02}:{s:02}");
+        let ts = format_log_timestamp(secs);
         {
             let mut g = self.entries.lock();
             if g.len() >= MAX_LOG_ENTRIES {
@@ -117,6 +114,49 @@ impl LogRing {
     }
 }
 
+/// Redacts MTProto secrets (`secret=...` query params and `Secret: <hex>` banner lines) so
+/// diagnostic logs (`milayo.log` and the UI log viewer) can be shared safely.
+fn sanitize_log_message(raw: &str) -> String {
+    let mut out = milayo_core::tg_proxy::redact_tg_link(raw);
+    if let Some(idx) = out.find("Secret:") {
+        let after_label = idx + "Secret:".len();
+        let ws_len = out[after_label..]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        let val_start = after_label + ws_len;
+        let val_len = out[val_start..]
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if val_len >= 16 {
+            out.replace_range(val_start..val_start + val_len, "***redacted***");
+        }
+    }
+    out
+}
+
+/// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS` (UTC) without extra dependencies.
+fn format_log_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem / 60) % 60, rem % 60);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{d:02} {h:02}:{m:02}:{s:02}")
+}
+
 struct MessageVisitor {
     parts: Vec<String>,
 }
@@ -124,7 +164,8 @@ struct MessageVisitor {
 impl Visit for MessageVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            self.parts.insert(0, format!("{value:?}").trim_matches('"').to_owned());
+            self.parts
+                .insert(0, format!("{value:?}").trim_matches('"').to_owned());
         } else {
             self.parts.push(format!("{}={value:?}", field.name()));
         }
@@ -149,9 +190,17 @@ impl<S: Subscriber> Layer<S> for RingLogLayer {
         event.record(&mut visitor);
         let msg = visitor.parts.join(" ");
         if !msg.is_empty() {
-            self.ring.push(event.metadata().level().as_str().to_owned(), msg);
+            self.ring
+                .push(event.metadata().level().as_str().to_owned(), msg);
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SavedStrategy {
+    id: String,
+    name: String,
+    dsl: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +231,28 @@ struct DesktopSettings {
     bypass_domains: String,
     system_proxy: bool,
     minimize_to_tray: bool,
+    /// Username for the LAN-shared mixed proxy (HTTP Basic / SOCKS5 RFC 1929).
+    lan_user: String,
+    /// Password for the LAN-shared mixed proxy; required when `lan_share` is enabled.
+    lan_pass: String,
+    /// Launch Mila YO minimized to tray when signing in to Windows.
+    autostart: bool,
+    /// Automatically start the connection after the app launches / signs in.
+    auto_connect: bool,
+    /// Enable the global connection toggle hotkey (Ctrl+Alt+M).
+    hotkey_enabled: bool,
+    /// Smart-DNS upstream DoH provider (`auto`, `adguard`, `yandex`, ..., `custom`).
+    dns_provider: String,
+    /// Custom DoH URL for `dns_provider = "custom"`.
+    custom_doh_url: String,
+    /// AI Smart-DNS DoT SNI front.
+    ai_dot_sni: String,
+    /// Fallback plain-UDP resolver IP for Smart-DNS.
+    dns_fallback_ip: String,
+    /// Suppress AAAA/HTTPS(65) answers and sinkhole IPv6 inside TUN.
+    suppress_aaaa: bool,
+    /// User-authored strategies pinned in the Strategy Studio.
+    saved_strategies: Vec<SavedStrategy>,
 }
 
 impl Default for DesktopSettings {
@@ -212,6 +283,17 @@ impl Default for DesktopSettings {
             bypass_domains: String::new(),
             system_proxy: true,
             minimize_to_tray: true,
+            lan_user: "milayo".to_owned(),
+            lan_pass: String::new(),
+            autostart: false,
+            auto_connect: false,
+            hotkey_enabled: true,
+            dns_provider: "auto".to_owned(),
+            custom_doh_url: String::new(),
+            ai_dot_sni: "auto".to_owned(),
+            dns_fallback_ip: "1.1.1.1".to_owned(),
+            suppress_aaaa: true,
+            saved_strategies: Vec::new(),
         }
     }
 }
@@ -233,6 +315,7 @@ struct AppRuntimeState {
     api_addr: Option<String>,
     conflicting_tuns: Vec<String>,
     log_file_path: String,
+    api_token_path: String,
     status: Option<serde_json::Value>,
 }
 
@@ -264,6 +347,7 @@ struct DesktopState {
     runtime: Mutex<ManagedRuntime>,
     logs: LogRing,
     quitting: std::sync::atomic::AtomicBool,
+    api_token: String,
 }
 
 impl DesktopState {
@@ -328,23 +412,131 @@ impl DesktopState {
             api_addr,
             conflicting_tuns,
             log_file_path,
+            api_token_path: self.data_dir.join("api-token.txt").display().to_string(),
             status,
         }
     }
 }
 
+const LEGACY_DATA_FILES: &[&str] = &[
+    "desktop-settings.json",
+    "autopilot-triplets.tsv",
+    "masque-config.json",
+    "custom-awg.conf",
+    "warp-identity.json",
+    "api-token.txt",
+];
+
 fn resolve_data_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("data");
+    let legacy = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("data")));
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local).join("MilaYO");
         if std::fs::create_dir_all(&candidate).is_ok() {
+            if let Some(legacy) = legacy.as_deref()
+                && legacy.is_dir()
+            {
+                for name in LEGACY_DATA_FILES {
+                    let src = legacy.join(name);
+                    let dst = candidate.join(name);
+                    if src.is_file() && !dst.exists() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+            }
             return candidate;
         }
+    }
+    if let Some(dir) = legacy
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        return dir;
     }
     let fallback = std::env::temp_dir().join("MilaYO");
     let _ = std::fs::create_dir_all(&fallback);
     fallback
+}
+
+fn load_or_create_api_token(path: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        let trimmed = raw.trim().to_owned();
+        if trimmed.len() >= 16 {
+            return trimmed;
+        }
+    }
+    let mut bytes = [0u8; 32];
+    let _ = getrandom::getrandom(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = std::fs::write(path, &token) {
+        warn!(%err, path = %path.display(), "failed to persist control API token");
+    }
+    token
+}
+
+#[cfg(windows)]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+        RegOpenKeyExW, RegSetValueExW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("RegOpenKeyExW(Run) failed: {rc}"));
+    }
+    let name = wide("MilaYO");
+    let result = if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cmd = format!("\"{}\" --minimized", exe.display());
+        let value = wide(&cmd);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW(MilaYO) failed: {rc}"))
+        }
+    } else {
+        let _ = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+        Ok(())
+    };
+    unsafe { RegCloseKey(hkey) };
+    result
+}
+
+#[cfg(not(windows))]
+fn set_autostart(_enabled: bool) -> Result<(), String> {
+    Ok(())
 }
 
 fn load_settings_from(path: &Path) -> DesktopSettings {
@@ -362,27 +554,47 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn build_mila_config(settings: &DesktopSettings, state: &DesktopState) -> Result<MilaConfig, String> {
-    let bind_host = if settings.lan_share {
+fn build_mila_config(
+    settings: &DesktopSettings,
+    state: &DesktopState,
+) -> Result<MilaConfig, String> {
+    let local_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let lan_share = settings.lan_share && settings.transport_scope == "local";
+    let bind_host = if lan_share {
         "0.0.0.0".to_owned()
     } else {
         "127.0.0.1".to_owned()
     };
-    let bind_ip = if settings.lan_share {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    let socks_auth = if lan_share {
+        let pass = settings.lan_pass.trim().to_owned();
+        if pass.is_empty() {
+            return Err(
+                "Для раздачи прокси в локальную сеть задайте логин и пароль в разделе «Сеть и туннели»."
+                    .to_owned(),
+            );
+        }
+        let username = if settings.lan_user.trim().is_empty() {
+            "milayo".to_owned()
+        } else {
+            settings.lan_user.trim().to_owned()
+        };
+        Some(ProxyAuth {
+            username,
+            password: pass,
+        })
     } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+        None
     };
 
     let dns_bind_addr = if settings.dns_enabled {
-        Some(SocketAddr::new(bind_ip, settings.dns_port))
+        Some(SocketAddr::new(local_ip, settings.dns_port))
     } else {
         None
     };
 
     let tg_proxy = if settings.tg_enabled {
         Some(TgProxyConfig {
-            bind_addr: SocketAddr::new(bind_ip, settings.tg_port),
+            bind_addr: SocketAddr::new(local_ip, settings.tg_port),
             secret: if settings.tg_secret.trim().is_empty() {
                 None
             } else {
@@ -399,10 +611,11 @@ fn build_mila_config(settings: &DesktopSettings, state: &DesktopState) -> Result
     let want_masque = settings.routing_mode == "masque";
     let masque = if want_masque {
         Some(MasqueServerConfig {
-            bind_addr: SocketAddr::new(bind_ip, settings.masque_port),
+            bind_addr: SocketAddr::new(local_ip, settings.masque_port),
             config_path: state.masque_config_path(),
             auto_register: true,
             use_http2: settings.masque_http2,
+            auto_fallback: !settings.masque_http2,
             sni_address: if settings.masque_sni.trim().is_empty() {
                 "consumer-masque.cloudflareclient.com".to_owned()
             } else {
@@ -416,6 +629,8 @@ fn build_mila_config(settings: &DesktopSettings, state: &DesktopState) -> Result
 
     #[cfg(windows)]
     let tun = if settings.transport_scope == "tun" {
+        // `"masque"` is dispatched to `MasqueTunRuntime` by the engine (masque: Some + tun: Some);
+        // the WinTun DPI-mode value here is only a placeholder and is never used in that branch.
         let mode = match settings.routing_mode.as_str() {
             "dpi" | "masque" => TunMode::Dpi,
             "warp" => TunMode::Warp,
@@ -443,11 +658,27 @@ fn build_mila_config(settings: &DesktopSettings, state: &DesktopState) -> Result
         Some(settings.custom_dsl.trim().to_owned())
     };
 
+    let dns_provider = settings.dns_provider.trim().to_ascii_lowercase();
+    if dns_provider == "custom"
+        && !settings
+            .custom_doh_url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("https://")
+    {
+        return Err(
+            "Для DNS-провайдера «custom» укажите HTTPS-URL DoH (например, https://dns.example/dns-query)."
+                .to_owned(),
+        );
+    }
+
     Ok(MilaConfig {
         socks_bind_host: bind_host,
         socks_port: settings.socks_port,
+        socks_auth,
         dns_bind_addr,
         api_bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17890)),
+        api_token: Some(state.api_token.clone()),
         tg_proxy,
         masque,
         #[cfg(windows)]
@@ -458,12 +689,18 @@ fn build_mila_config(settings: &DesktopSettings, state: &DesktopState) -> Result
         custom_dsl,
         autopilot_enabled: settings.autopilot_enabled,
         force_rescan: false,
-        network_key: "windows-lan".to_owned(),
+        network_key: "auto".to_owned(),
         isp_asn: "auto".to_owned(),
         store_path: state.store_path(),
         ai_smart_dns: settings.ai_smart_dns,
         game_smart_dns: settings.game_smart_dns,
         youtube_eu_doh: settings.youtube_eu_doh,
+        dns_provider,
+        custom_doh_url: settings.custom_doh_url.trim().to_owned(),
+        ai_dot_sni: settings.ai_dot_sni.clone(),
+        dns_fallback_ip: settings.dns_fallback_ip.clone(),
+        suppress_aaaa: settings.suppress_aaaa,
+        bypass_domains: split_csv(&settings.bypass_domains),
         warpscout_bin: None,
     })
 }
@@ -542,12 +779,44 @@ fn get_settings(state: State<'_, Arc<DesktopState>>) -> DesktopSettings {
     state.settings.lock().clone()
 }
 
-#[tauri::command]
-fn save_settings(state: State<'_, Arc<DesktopState>>, settings: DesktopSettings) -> Result<(), String> {
+fn persist_settings(state: &DesktopState, settings: &DesktopSettings) -> Result<(), String> {
+    if settings.socks_port == 0
+        || settings.dns_port == 0
+        || settings.tg_port == 0
+        || settings.masque_port == 0
+    {
+        return Err("Порты должны быть в диапазоне 1–65535".to_owned());
+    }
+    let previous_autostart = state.settings.lock().autostart;
     *state.settings.lock() = settings.clone();
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::write(state.settings_path(), json).map_err(|e| e.to_string())?;
+    if (settings.autostart != previous_autostart || settings.autostart)
+        && let Err(err) = set_autostart(settings.autostart)
+    {
+        warn!(%err, "failed to update Windows autostart registry entry");
+    }
     Ok(())
+}
+
+#[tauri::command]
+fn save_settings(
+    state: State<'_, Arc<DesktopState>>,
+    settings: DesktopSettings,
+) -> Result<(), String> {
+    persist_settings(&state, &settings)
+}
+
+#[tauri::command]
+fn import_settings(
+    state: State<'_, Arc<DesktopState>>,
+    payload: String,
+) -> Result<DesktopSettings, String> {
+    let parsed: DesktopSettings = serde_json::from_str(payload.trim())
+        .map_err(|e| format!("Некорректный JSON настроек: {e}"))?;
+    persist_settings(&state, &parsed)?;
+    info!("Imported desktop settings from JSON");
+    Ok(parsed)
 }
 
 #[tauri::command]
@@ -613,6 +882,40 @@ async fn test_dsl(
 }
 
 #[tauri::command]
+fn get_strategy_catalog() -> Vec<milayo_core::strategy_catalog::StrategyTemplate> {
+    milayo_core::strategy_catalog::builtin_templates()
+}
+
+#[tauri::command]
+async fn fetch_remote_strategies(
+    url: Option<String>,
+) -> Result<milayo_core::strategy_catalog::RemoteCatalog, String> {
+    milayo_core::strategy_catalog::fetch_remote_catalog(url).await
+}
+
+#[tauri::command]
+async fn batch_test_strategies(
+    strategies: Vec<String>,
+    mobile: bool,
+    timeout_ms: Option<u64>,
+) -> Result<milayo_core::strategy_batch::BatchTestReport, String> {
+    if strategies.is_empty() {
+        return Err("Список стратегий пуст".to_owned());
+    }
+    Ok(
+        milayo_core::strategy_batch::run_batch_test(
+            milayo_core::strategy_batch::BatchTestOptions {
+                strategies,
+                mobile,
+                timeout_ms: timeout_ms.unwrap_or(5_000),
+                concurrency: milayo_core::strategy_batch::DEFAULT_BATCH_CONCURRENCY,
+            },
+        )
+        .await,
+    )
+}
+
+#[tauri::command]
 fn get_presets() -> Vec<PresetItem> {
     describe_presets()
         .into_iter()
@@ -632,7 +935,9 @@ async fn run_doctor(state: State<'_, Arc<DesktopState>>) -> Result<DoctorReport,
 }
 
 #[tauri::command]
-async fn run_channel_probe(state: State<'_, Arc<DesktopState>>) -> Result<NetworkProbeReport, String> {
+async fn run_channel_probe(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<NetworkProbeReport, String> {
     let cfg = state.settings.lock().clone();
     let awg_conf = if cfg.awg_conf_path.trim().is_empty() {
         None
@@ -649,6 +954,7 @@ async fn run_channel_probe(state: State<'_, Arc<DesktopState>>) -> Result<Networ
         dpi_strategy,
         awg_conf,
         masque_sni: cfg.masque_sni,
+        warp_identity_path: Some(state.data_dir.join("warp-identity.json")),
     })
     .await)
 }
@@ -668,8 +974,8 @@ fn save_awg_conf_text(
 #[tauri::command]
 async fn probe_awg(conf_path: Option<String>) -> Result<AwgProbeResult, String> {
     let awg_cfg = if let Some(path_str) = conf_path.filter(|s| !s.trim().is_empty()) {
-        let mut parsed = parse_awg_conf_file(Path::new(path_str.trim()))
-            .map_err(|e| format!("{e:#}"))?;
+        let mut parsed =
+            parse_awg_conf_file(Path::new(path_str.trim())).map_err(|e| format!("{e:#}"))?;
         resolve_awg_endpoints(&mut parsed)
             .await
             .map_err(|e| format!("{e:#}"))?;
@@ -789,6 +1095,8 @@ async fn relaunch_as_admin(
             .chain(std::iter::once(0))
             .collect();
 
+        // The elevated child process must be able to acquire the single-instance mutex.
+        release_single_instance();
         let rc = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
@@ -804,7 +1112,10 @@ async fn relaunch_as_admin(
             ) as isize
         };
         if rc <= 32 {
-            return Err("Повышение прав отменено пользователем или заблокировано системой".to_owned());
+            let _ = acquire_single_instance();
+            return Err(
+                "Повышение прав отменено пользователем или заблокировано системой".to_owned(),
+            );
         }
         state
             .quitting
@@ -816,6 +1127,109 @@ async fn relaunch_as_admin(
     {
         let _ = (app, auto_tun);
         Err("Повышение прав UAC поддерживается только на Windows".to_owned())
+    }
+}
+
+/// Registers the global `Ctrl+Alt+M` connection toggle hotkey on a dedicated message-loop thread.
+#[cfg(windows)]
+fn spawn_global_hotkey(state: Arc<DesktopState>) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+    const HOTKEY_ID: i32 = 0x4D59;
+    let spawned = std::thread::Builder::new()
+        .name("milayo-hotkey".to_owned())
+        .spawn(move || unsafe {
+            let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+            if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, 'M' as u32) == 0 {
+                warn!("failed to register global hotkey Ctrl+Alt+M (already in use?)");
+                return;
+            }
+            info!("Registered global hotkey Ctrl+Alt+M for connection toggle");
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
+                    let st = Arc::clone(&state);
+                    tauri::async_runtime::spawn(async move {
+                        if !st.settings.lock().hotkey_enabled {
+                            return;
+                        }
+                        let phase = st.runtime.lock().phase.clone();
+                        if phase == "running" {
+                            info!("Global hotkey: stopping engine");
+                            stop_engine_inner(&st).await;
+                        } else if phase != "starting" && phase != "stopping" {
+                            info!("Global hotkey: starting engine");
+                            let cfg = st.settings.lock().clone();
+                            if let Err(err) = start_engine_inner(&st, cfg).await {
+                                warn!(%err, "global hotkey start failed");
+                            }
+                        }
+                    });
+                }
+            }
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+        });
+    if let Err(err) = spawned {
+        warn!(%err, "failed to spawn global hotkey thread");
+    }
+}
+
+#[cfg(windows)]
+static SINGLE_INSTANCE_HANDLE: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// Creates a per-session named mutex so only one Mila YO GUI instance can run at a time.
+#[cfg(windows)]
+fn acquire_single_instance() -> bool {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\app.milayo.desktop.single-instance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if handle.is_null() {
+        return true;
+    }
+    SINGLE_INSTANCE_HANDLE.store(handle as isize, Ordering::Release);
+    !already
+}
+
+/// Releases the single-instance mutex before handing over to an elevated relaunch.
+#[cfg(windows)]
+fn release_single_instance() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    let raw = SINGLE_INSTANCE_HANDLE.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            CloseHandle(raw as *mut core::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_already_running_message() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    let text: Vec<u16> = "Mila YO уже запущен. Откройте его окно из системного трея."
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let caption: Vec<u16> = "Mila YO".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
@@ -860,9 +1274,18 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    if milayo_core::guard::run_watchdog_from_args() {
+        return;
+    }
+    #[cfg(windows)]
+    if !acquire_single_instance() {
+        show_already_running_message();
+        return;
+    }
     milayo_core::init_crypto();
 
     let data_dir = resolve_data_dir();
+    let api_token = load_or_create_api_token(&data_dir.join("api-token.txt"));
     let logs = LogRing::default();
     logs.attach_file(data_dir.join("milayo.log"));
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -884,6 +1307,12 @@ fn main() {
     }
     let initial_settings = load_settings_from(&data_dir.join("desktop-settings.json"));
     let auto_tun_arg = std::env::args().any(|a| a == "--auto-tun");
+    let minimized_arg = std::env::args().any(|a| a == "--minimized");
+    if initial_settings.autostart
+        && let Err(err) = set_autostart(true)
+    {
+        warn!(%err, "failed to sync autostart registry entry on startup");
+    }
 
     let shared = Arc::new(DesktopState {
         data_dir,
@@ -896,12 +1325,14 @@ fn main() {
         }),
         logs,
         quitting: std::sync::atomic::AtomicBool::new(false),
+        api_token,
     });
 
     let state_for_setup = Arc::clone(&shared);
     let state_for_window = Arc::clone(&shared);
+    let state_for_exit = Arc::clone(&shared);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(shared)
         .setup(move |app| {
             let show_item = MenuItemBuilder::with_id("show", "Открыть Mila YO").build(app)?;
@@ -951,6 +1382,16 @@ fn main() {
             }
             tray_builder.build(app)?;
 
+            if minimized_arg
+                && !auto_tun_arg
+                && let Some(win) = app.get_webview_window("main")
+            {
+                let _ = win.hide();
+            }
+
+            #[cfg(windows)]
+            spawn_global_hotkey(Arc::clone(&state_for_setup));
+
             if auto_tun_arg && is_process_elevated() {
                 let st = Arc::clone(&state_for_setup);
                 let mut cfg = st.settings.lock().clone();
@@ -958,6 +1399,14 @@ fn main() {
                 *st.settings.lock() = cfg.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = start_engine_inner(&st, cfg).await;
+                });
+            } else if state_for_setup.settings.lock().auto_connect {
+                let st = Arc::clone(&state_for_setup);
+                tauri::async_runtime::spawn(async move {
+                    let cfg = st.settings.lock().clone();
+                    if let Err(err) = start_engine_inner(&st, cfg).await {
+                        warn!(%err, "auto-connect on startup failed");
+                    }
                 });
             }
 
@@ -971,8 +1420,10 @@ fn main() {
                 {
                     return;
                 }
+                let phase = state_for_window.runtime.lock().phase.clone();
                 let hide_to_tray = state_for_window.settings.lock().minimize_to_tray
-                    || state_for_window.runtime.lock().phase == "running";
+                    || phase == "running"
+                    || phase == "starting";
                 if hide_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
@@ -983,6 +1434,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            import_settings,
             get_state,
             start_engine,
             stop_engine,
@@ -990,6 +1442,9 @@ fn main() {
             set_custom_dsl,
             test_dsl,
             get_presets,
+            get_strategy_catalog,
+            fetch_remote_strategies,
+            batch_test_strategies,
             run_doctor,
             run_channel_probe,
             save_awg_conf_text,
@@ -999,6 +1454,36 @@ fn main() {
             open_external,
             relaunch_as_admin,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Mila YO desktop application");
+        .build(tauri::generate_context!())
+        .expect("failed to build Mila YO desktop application");
+
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let guard_path = state_for_exit.data_dir.join("guard-state.json");
+            if milayo_core::guard::cleanup_state(&guard_path) {
+                info!("Restored global OS state during application exit");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_log_message;
+
+    #[test]
+    fn redacts_mtproto_secrets_in_logs() {
+        assert_eq!(
+            sanitize_log_message("  Secret:        7fa07fa73f649e111507147e5c90b480"),
+            "  Secret:        ***redacted***"
+        );
+        assert_eq!(
+            sanitize_log_message("    tg://proxy?server=127.0.0.1&port=1443&secret=dd7fa07fa7"),
+            "    tg://proxy?server=127.0.0.1&port=1443&secret=***redacted***"
+        );
+        assert_eq!(
+            sanitize_log_message("Mila YO desktop started version=0.5.2"),
+            "Mila YO desktop started version=0.5.2"
+        );
+    }
 }

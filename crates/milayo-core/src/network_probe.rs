@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,12 @@ use crate::awg_conf::{
 
 const DEFAULT_FAST_DPI_ARGS: &str =
     "-d 1 -s 1+s -s 3+s -s 0+sm -s 0+se -At,r,s -r 1+s -s 0+sm -s 0+se";
-const MASQUE_H3_ENDPOINTS: &[([u8; 4], u16)] = &[([162, 159, 198, 1], 443), ([162, 159, 198, 2], 443)];
-const MASQUE_H2_ENDPOINTS: &[([u8; 4], u16)] = &[([162, 159, 198, 1], 443), ([162, 159, 198, 1], 8443)];
-const RUNET_CONTROL_ENDPOINTS: &[([u8; 4], u16)] = &[([77, 88, 8, 8], 443), ([77, 88, 55, 242], 443)];
+const MASQUE_H3_ENDPOINTS: &[([u8; 4], u16)] =
+    &[([162, 159, 198, 1], 443), ([162, 159, 198, 2], 443)];
+const MASQUE_H2_ENDPOINTS: &[([u8; 4], u16)] =
+    &[([162, 159, 198, 1], 443), ([162, 159, 198, 1], 8443)];
+const RUNET_CONTROL_ENDPOINTS: &[([u8; 4], u16)] =
+    &[([77, 88, 8, 8], 443), ([77, 88, 55, 242], 443)];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeChannelStatus {
@@ -30,6 +33,10 @@ pub struct NetworkProbeOptions {
     pub dpi_strategy: Option<String>,
     pub awg_conf: Option<PathBuf>,
     pub masque_sni: String,
+    /// Optional path to a reusable WARP AWG identity (avoids registering a new Cloudflare device
+    /// on every channel-probe run).
+    #[serde(default)]
+    pub warp_identity_path: Option<PathBuf>,
 }
 
 impl Default for NetworkProbeOptions {
@@ -39,8 +46,48 @@ impl Default for NetworkProbeOptions {
             dpi_strategy: None,
             awg_conf: None,
             masque_sni: usque_cloudflare_api::CONNECT_SNI.to_owned(),
+            warp_identity_path: None,
         }
     }
+}
+
+fn load_cached_identity(path: &Path) -> Option<vela_awg::AwgEnrolledIdentity> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let reserved = v.get("reserved")?.as_array()?;
+    if reserved.len() != 3 {
+        return None;
+    }
+    let r: Vec<u8> = reserved
+        .iter()
+        .map(|x| x.as_u64().map(|n| n as u8))
+        .collect::<Option<Vec<u8>>>()?;
+    let v4 = v.get("addressV4")?.as_str()?.parse().ok()?;
+    let v6 = v
+        .get("addressV6")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok());
+    Some(vela_awg::AwgEnrolledIdentity {
+        private_key_b64: v.get("privateKey")?.as_str()?.to_owned(),
+        public_key_b64: v.get("publicKey")?.as_str()?.to_owned(),
+        peer_public_key_b64: v.get("peerPublicKey")?.as_str()?.to_owned(),
+        client_id_b64: v.get("clientId")?.as_str()?.to_owned(),
+        client_id_reserved: [r[0], r[1], r[2]],
+        address_v4: v4,
+        address_v6: v6,
+        reg_id: v.get("regId")?.as_str()?.to_owned(),
+        token: v.get("token")?.as_str()?.to_owned(),
+        account_type: v.get("accountType")?.as_str()?.to_owned(),
+    })
+}
+
+fn save_cached_identity(path: &Path, id: &vela_awg::AwgEnrolledIdentity) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, id.to_json_string());
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,7 +244,11 @@ async fn probe_dpi_youtube(strategy: Option<String>, is_mobile: bool) -> ProbeCh
         .unwrap_or_else(|| parsed.total_ms.min(u32::MAX as u64) as u32);
     let detail = if ok {
         if parsed.domains_total > 0 {
-            format!("{}/{} OK", parsed.domains_passed.max(1), parsed.domains_total)
+            format!(
+                "{}/{} OK",
+                parsed.domains_passed.max(1),
+                parsed.domains_total
+            )
         } else {
             "TLS OK".to_owned()
         }
@@ -210,7 +261,10 @@ async fn probe_dpi_youtube(strategy: Option<String>, is_mobile: bool) -> ProbeCh
     ProbeChannelStatus { ok, rtt_ms, detail }
 }
 
-async fn probe_awg_udp(conf_path: Option<PathBuf>) -> ProbeChannelStatus {
+async fn probe_awg_udp(
+    conf_path: Option<PathBuf>,
+    identity_path: Option<PathBuf>,
+) -> ProbeChannelStatus {
     let awg_cfg = if let Some(path) = conf_path {
         let mut parsed = match parse_awg_conf_file(&path) {
             Ok(p) => p,
@@ -231,26 +285,36 @@ async fn probe_awg_udp(conf_path: Option<PathBuf>) -> ProbeChannelStatus {
         }
         parsed.config
     } else {
-        let id = match tokio::time::timeout(
-            Duration::from_secs(5),
-            vela_awg::enroll_warp_account("Windows Desktop"),
-        )
-        .await
-        {
-            Ok(Ok(id)) => id,
-            Ok(Err(err)) => {
-                return ProbeChannelStatus {
-                    ok: false,
-                    rtt_ms: 0,
-                    detail: format!("enroll_failed: {err}"),
+        let cached = identity_path.as_deref().and_then(load_cached_identity);
+        let id = match cached {
+            Some(id) => id,
+            None => {
+                let enrolled = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    vela_awg::enroll_warp_account("Windows Desktop"),
+                )
+                .await
+                {
+                    Ok(Ok(id)) => id,
+                    Ok(Err(err)) => {
+                        return ProbeChannelStatus {
+                            ok: false,
+                            rtt_ms: 0,
+                            detail: format!("enroll_failed: {err}"),
+                        };
+                    }
+                    Err(_) => {
+                        return ProbeChannelStatus {
+                            ok: false,
+                            rtt_ms: 0,
+                            detail: "enroll_timeout".to_owned(),
+                        };
+                    }
                 };
-            }
-            Err(_) => {
-                return ProbeChannelStatus {
-                    ok: false,
-                    rtt_ms: 0,
-                    detail: "enroll_timeout".to_owned(),
-                };
+                if let Some(path) = identity_path.as_deref() {
+                    save_cached_identity(path, &enrolled);
+                }
+                enrolled
             }
         };
         match build_warp_config_from_identity(&id, Vec::new()) {
@@ -285,7 +349,8 @@ async fn probe_awg_udp(conf_path: Option<PathBuf>) -> ProbeChannelStatus {
 
 async fn probe_masque_quic_h3(ip: [u8; 4], port: u16) -> ProbeChannelStatus {
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port);
-    let Ok(std_udp) = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+    let Ok(std_udp) =
+        std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
     else {
         return ProbeChannelStatus {
             ok: false,
@@ -394,9 +459,7 @@ fn build_minimal_tls_client_hello(sni: &str) -> Vec<u8> {
     body.extend_from_slice(&[0x5a; 32]); // random
     body.push(0x00); // session_id len = 0
     // Cipher suites (TLS 1.3 + TLS 1.2 ECDHE)
-    let suites: [u8; 10] = [
-        0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2f, 0xc0, 0x2b,
-    ];
+    let suites: [u8; 10] = [0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2f, 0xc0, 0x2b];
     body.extend_from_slice(&(suites.len() as u16).to_be_bytes());
     body.extend_from_slice(&suites);
     body.extend_from_slice(&[0x01, 0x00]); // compression: null
@@ -418,7 +481,10 @@ fn build_minimal_tls_client_hello(sni: &str) -> Vec<u8> {
     rec
 }
 
-async fn connect_tcp_protected(target: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+async fn connect_tcp_protected(
+    target: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
     let sock = if target.is_ipv6() {
         TcpSocket::new_v6()?
     } else {
@@ -520,8 +586,16 @@ async fn probe_masque(sni: String) -> ProbeChannelStatus {
     let (h3_a, h3_b, h2_a, h2_b) = tokio::join!(
         probe_masque_quic_h3(MASQUE_H3_ENDPOINTS[0].0, MASQUE_H3_ENDPOINTS[0].1),
         probe_masque_quic_h3(MASQUE_H3_ENDPOINTS[1].0, MASQUE_H3_ENDPOINTS[1].1),
-        probe_masque_tls_h2(MASQUE_H2_ENDPOINTS[0].0, MASQUE_H2_ENDPOINTS[0].1, &sni_clean),
-        probe_masque_tls_h2(MASQUE_H2_ENDPOINTS[1].0, MASQUE_H2_ENDPOINTS[1].1, &sni_clean),
+        probe_masque_tls_h2(
+            MASQUE_H2_ENDPOINTS[0].0,
+            MASQUE_H2_ENDPOINTS[0].1,
+            &sni_clean
+        ),
+        probe_masque_tls_h2(
+            MASQUE_H2_ENDPOINTS[1].0,
+            MASQUE_H2_ENDPOINTS[1].1,
+            &sni_clean
+        ),
     );
 
     // Prefer fastest working H3; if H3 is blocked, fall back to fastest working H2 (TCP).
@@ -571,7 +645,7 @@ pub async fn run_network_probe(opts: NetworkProbeOptions) -> NetworkProbeReport 
 
     let (dpi, awg, masque) = tokio::join!(
         probe_dpi_youtube(opts.dpi_strategy, opts.is_mobile),
-        probe_awg_udp(opts.awg_conf),
+        probe_awg_udp(opts.awg_conf, opts.warp_identity_path),
         probe_masque(opts.masque_sni),
     );
 
@@ -609,8 +683,12 @@ mod tests {
     #[test]
     fn quic_version_negotiation_validation() {
         assert!(is_valid_quic_version_negotiation(&[0x80, 0, 0, 0, 0, 8, 1]));
-        assert!(!is_valid_quic_version_negotiation(&[0x40, 0, 0, 0, 0, 8, 1]));
-        assert!(!is_valid_quic_version_negotiation(&[0x80, 0, 0, 0, 1, 8, 1]));
+        assert!(!is_valid_quic_version_negotiation(&[
+            0x40, 0, 0, 0, 0, 8, 1
+        ]));
+        assert!(!is_valid_quic_version_negotiation(&[
+            0x80, 0, 0, 0, 1, 8, 1
+        ]));
         assert!(!is_valid_quic_version_negotiation(&[0x80, 0, 0]));
     }
 

@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "milayo-cli"
-version = "0.3.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2407,15 +2407,21 @@ dependencies = [
 
 [[package]]
 name = "milayo-core"
-version = "0.3.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
+ "bytes",
+ "getrandom 0.2.17",
  "parking_lot",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tg-ws-proxy-rs",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "usque-cloudflare-api",
  "usque-config",
@@ -2430,15 +2436,17 @@ dependencies = [
  "vela-dpi",
  "vela-proto",
  "vela-tun",
+ "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "wintun-bindings",
 ]
 
 [[package]]
 name = "milayo-desktop"
-version = "0.3.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
+ "getrandom 0.2.17",
  "milayo-core",
  "parking_lot",
  "serde",

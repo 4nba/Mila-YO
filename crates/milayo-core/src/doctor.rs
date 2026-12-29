@@ -16,21 +16,40 @@ const DEFAULT_WINTUN_CANDIDATES: &[&str] = &[
     r"C:\Windows\System32\wintun.dll",
 ];
 
-/// Locates a signed `wintun.dll` on the host machine (for Stage 3 L3 TUN mode).
+#[cfg(windows)]
+fn wintun_signature_ok(path: &Path) -> bool {
+    crate::tun_win::verify_authenticode(path)
+}
+
+#[cfg(not(windows))]
+fn wintun_signature_ok(_path: &Path) -> bool {
+    false
+}
+
+/// Locates a genuinely Authenticode-signed `wintun.dll` on the host machine (for L3 TUN mode).
+/// Unsigned or tampered DLLs are rejected with a warning instead of being loaded into an
+/// elevated process.
 pub fn find_wintun_dll() -> Option<PathBuf> {
+    static VERIFIED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if let Some(cached) = VERIFIED.get() {
+        return cached.clone();
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let beside = dir.join("wintun.dll");
-        if beside.is_file() {
-            return Some(beside);
-        }
+        candidates.push(dir.join("wintun.dll"));
     }
-    for candidate in DEFAULT_WINTUN_CANDIDATES {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
+    candidates.extend(DEFAULT_WINTUN_CANDIDATES.iter().map(PathBuf::from));
+    for p in candidates {
+        if !p.is_file() {
+            continue;
+        }
+        if wintun_signature_ok(&p) {
+            let _ = VERIFIED.set(Some(p.clone()));
             return Some(p);
         }
+        tracing::warn!(path = %p.display(), "ignoring wintun.dll with invalid or untrusted Authenticode signature");
     }
     None
 }
@@ -78,12 +97,10 @@ pub async fn run_doctor(
         ];
         for (domain, category) in targets {
             let started = Instant::now();
-            let ips = tokio::time::timeout(
-                Duration::from_secs(4),
-                resolver.resolve_ipv4_addrs(domain),
-            )
-            .await
-            .unwrap_or_default();
+            let ips =
+                tokio::time::timeout(Duration::from_secs(4), resolver.resolve_ipv4_addrs(domain))
+                    .await
+                    .unwrap_or_default();
             dns_probes.push(DnsProbeResult {
                 domain: domain.to_owned(),
                 category,

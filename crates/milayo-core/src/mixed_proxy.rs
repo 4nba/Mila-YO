@@ -3,12 +3,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use vela_dns::SmartDnsResolver;
+
+use crate::config::ProxyAuth;
 
 const MAX_CONCURRENT_CLIENTS: usize = 512;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,12 +34,27 @@ pub struct MixedSmartDns {
     pub resolver: Arc<SmartDnsResolver>,
     pub direct_ai_bypass: bool,
     pub direct_game_bypass: bool,
+    /// Extra domains (exact or subdomain suffix) that always connect directly, skipping DPI.
+    pub bypass_domains: Vec<String>,
+}
+
+fn host_matches_domain_list(host: &str, domains: &[String]) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    domains.iter().any(|raw| {
+        let d = raw
+            .trim()
+            .trim_start_matches("*.")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !d.is_empty() && (clean == d || clean.ends_with(&format!(".{d}")))
+    })
 }
 
 fn should_bypass_dpi(host: &str, cfg: &MixedSmartDns) -> bool {
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
     (cfg.direct_ai_bypass && vela_dns::is_ai_geo_restricted_domain(&clean))
         || (cfg.direct_game_bypass && vela_dns::is_game_smart_dns_domain(&clean))
+        || host_matches_domain_list(&clean, &cfg.bypass_domains)
 }
 
 fn is_usable_direct_ip(ip: IpAddr) -> bool {
@@ -59,32 +77,36 @@ impl MixedProxyServer {
         preferred_port: u16,
         upstream_socks5: SocketAddr,
         smart_dns: Option<MixedSmartDns>,
+        auth: Option<ProxyAuth>,
     ) -> io::Result<Self> {
         let host = if bind_host.trim().is_empty() {
             "127.0.0.1"
         } else {
             bind_host.trim()
         };
-
-        let candidates = if preferred_port == 0 {
-            vec![0]
-        } else {
-            vec![preferred_port, 10808, 10818, 0]
-        };
-
-        let mut listener = None;
-        let mut last_err = None;
-        for port in candidates {
-            match TcpListener::bind(format!("{host}:{port}")).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
+        if !is_loopback_bind_host(host) && auth.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to expose the mixed proxy on a non-loopback address without authentication",
+            ));
         }
-        let listener =
-            listener.ok_or_else(|| last_err.unwrap_or_else(|| io::Error::other("bind failed")))?;
+        if let Some(a) = auth.as_ref()
+            && (a.username.trim().is_empty() || a.password.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "proxy authentication requires a non-empty username and password",
+            ));
+        }
+
+        let listener = TcpListener::bind(format!("{host}:{preferred_port}"))
+            .await
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("mixed proxy port {host}:{preferred_port} is unavailable: {e}"),
+                )
+            })?;
         let bind_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -92,6 +114,7 @@ impl MixedProxyServer {
             %bind_addr,
             %upstream_socks5,
             smart_dns = smart_dns.is_some(),
+            auth = auth.is_some(),
             "Mixed HTTP/SOCKS5/SOCKS4a local proxy listening"
         );
 
@@ -113,10 +136,13 @@ impl MixedProxyServer {
                                     continue;
                                 };
                                 let dns = smart_dns.clone();
+                                let auth = auth.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     let _ = stream.set_nodelay(true);
-                                    if let Err(err) = handle_client(stream, upstream_socks5, dns).await {
+                                    if let Err(err) =
+                                        handle_client(stream, upstream_socks5, dns, auth).await
+                                    {
                                         debug!(%err, "mixed proxy client closed");
                                     }
                                 });
@@ -151,10 +177,35 @@ impl MixedProxyServer {
     }
 }
 
+fn is_loopback_bind_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn auth_matches(auth: &ProxyAuth, username: &[u8], password: &[u8]) -> bool {
+    let user_ok = constant_time_eq(auth.username.as_bytes(), username);
+    let pass_ok = constant_time_eq(auth.password.as_bytes(), password);
+    user_ok && pass_ok
+}
+
 async fn handle_client(
     mut client: TcpStream,
     upstream_socks5: SocketAddr,
     smart_dns: Option<MixedSmartDns>,
+    auth: Option<ProxyAuth>,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut first))
@@ -162,9 +213,20 @@ async fn handle_client(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy greeting timeout"))??;
 
     match first[0] {
-        0x05 => handle_socks5(client, upstream_socks5, smart_dns).await,
-        0x04 => handle_socks4(client, upstream_socks5, smart_dns).await,
-        b if b.is_ascii_alphabetic() => handle_http(client, b, upstream_socks5, smart_dns).await,
+        0x05 => handle_socks5(client, upstream_socks5, smart_dns, auth).await,
+        0x04 => {
+            if auth.is_some() {
+                let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SOCKS4 is disabled while proxy authentication is enabled",
+                ));
+            }
+            handle_socks4(client, upstream_socks5, smart_dns).await
+        }
+        b if b.is_ascii_alphabetic() => {
+            handle_http(client, b, upstream_socks5, smart_dns, auth).await
+        }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported proxy protocol byte 0x{other:02x}"),
@@ -172,20 +234,44 @@ async fn handle_client(
     }
 }
 
+struct ResolvedTargets {
+    primary: ProxyTarget,
+    direct_candidates: Vec<IpAddr>,
+    try_direct: bool,
+    is_ai_domain: bool,
+}
+
 async fn resolve_via_smart_dns(
     target: &ProxyTarget,
     smart_dns: Option<&MixedSmartDns>,
-) -> (ProxyTarget, bool) {
+) -> ResolvedTargets {
     let ProxyTarget::Domain(host, port) = target else {
-        return (target.clone(), false);
+        return ResolvedTargets {
+            primary: target.clone(),
+            direct_candidates: Vec::new(),
+            try_direct: false,
+            is_ai_domain: false,
+        };
     };
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return (ProxyTarget::Ip(ip, *port), false);
+        return ResolvedTargets {
+            primary: ProxyTarget::Ip(ip, *port),
+            direct_candidates: Vec::new(),
+            try_direct: false,
+            is_ai_domain: false,
+        };
     }
     let Some(cfg) = smart_dns else {
-        return (target.clone(), false);
+        return ResolvedTargets {
+            primary: target.clone(),
+            direct_candidates: Vec::new(),
+            try_direct: false,
+            is_ai_domain: false,
+        };
     };
-    let try_direct = should_bypass_dpi(host, cfg);
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let is_ai_domain = cfg.direct_ai_bypass && vela_dns::is_ai_geo_restricted_domain(&clean);
+    let try_direct = should_bypass_dpi(&clean, cfg);
     if let Ok(ips) = tokio::time::timeout(
         SMART_DNS_TIMEOUT,
         cfg.resolver.resolve_diverse_ipv4_addrs(host),
@@ -193,10 +279,27 @@ async fn resolve_via_smart_dns(
     .await
         && let Some(&first_ip) = ips.first()
     {
-        let ip = IpAddr::V4(first_ip);
-        return (ProxyTarget::Ip(ip, *port), try_direct && is_usable_direct_ip(ip));
+        let direct_candidates: Vec<IpAddr> = if try_direct {
+            ips.into_iter()
+                .map(IpAddr::V4)
+                .filter(|ip| is_usable_direct_ip(*ip))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return ResolvedTargets {
+            primary: ProxyTarget::Ip(IpAddr::V4(first_ip), *port),
+            try_direct: !direct_candidates.is_empty(),
+            direct_candidates,
+            is_ai_domain,
+        };
     }
-    (target.clone(), false)
+    ResolvedTargets {
+        primary: target.clone(),
+        direct_candidates: Vec::new(),
+        try_direct: false,
+        is_ai_domain,
+    }
 }
 
 async fn connect_direct_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
@@ -231,28 +334,105 @@ async fn connect_direct_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<T
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct Smart-DNS TCP timeout"))?
 }
 
+async fn dial_direct_candidates(
+    candidates: &[IpAddr],
+    port: u16,
+    target: &ProxyTarget,
+    smart_dns: Option<&MixedSmartDns>,
+) -> (Option<TcpStream>, Vec<IpAddr>) {
+    let mut failed = Vec::new();
+    for &ip in candidates {
+        let addr = SocketAddr::new(ip, port);
+        match connect_direct_tcp(addr, HANDSHAKE_TIMEOUT).await {
+            Ok(stream) => {
+                debug!(
+                    ?target,
+                    %addr,
+                    "Connected directly to Smart-DNS / bypass target (DPI bypassed)"
+                );
+                return (Some(stream), failed);
+            }
+            Err(err) => {
+                failed.push(ip);
+                if let Some(cfg) = smart_dns
+                    && cfg.direct_ai_bypass
+                    && let IpAddr::V4(v4) = ip
+                    && cfg.resolver.ai_proxy_ips.contains(v4)
+                {
+                    cfg.resolver.mark_ai_proxy_dead(v4);
+                }
+                debug!(
+                    ?target,
+                    %addr,
+                    %err,
+                    "Direct Smart-DNS connect failed; trying next candidate"
+                );
+            }
+        }
+    }
+    (None, failed)
+}
+
 async fn dial_upstream_socks5(
     upstream_socks5: SocketAddr,
     target: &ProxyTarget,
     smart_dns: Option<&MixedSmartDns>,
 ) -> io::Result<TcpStream> {
-    let (resolved, try_direct) = resolve_via_smart_dns(target, smart_dns).await;
-    if try_direct && let ProxyTarget::Ip(ip, port) = resolved {
-        let addr = SocketAddr::new(ip, port);
-        match connect_direct_tcp(addr, HANDSHAKE_TIMEOUT).await {
-            Ok(stream) => {
-                debug!(?target, %addr, "Connected directly to Smart-DNS SNI-proxy (DPI bypassed)");
-                return Ok(stream);
-            }
-            Err(err) => {
-                debug!(?target, %addr, %err, "Direct Smart-DNS connect failed; falling back to DPI upstream");
+    let resolved = resolve_via_smart_dns(target, smart_dns).await;
+    let port = match target {
+        ProxyTarget::Ip(_, p) | ProxyTarget::Domain(_, p) => *p,
+    };
+
+    if resolved.try_direct {
+        let (stream, failed_first) =
+            dial_direct_candidates(&resolved.direct_candidates, port, target, smart_dns).await;
+        if let Some(s) = stream {
+            return Ok(s);
+        }
+
+        // If all IPs from the primary AI Smart-DNS provider (e.g. MagicDNS) failed and were marked
+        // dead, re-resolve once so the cascade fails over to the next provider (Webshift / backups)
+        // instead of forwarding the same dead IP into `vela-dpi`.
+        if resolved.is_ai_domain
+            && let (ProxyTarget::Domain(host, _), Some(cfg)) = (target, smart_dns)
+            && let Ok(retry_ips) = tokio::time::timeout(
+                SMART_DNS_TIMEOUT,
+                cfg.resolver.resolve_diverse_ipv4_addrs(host),
+            )
+            .await
+        {
+            let retry_candidates: Vec<IpAddr> = retry_ips
+                .into_iter()
+                .map(IpAddr::V4)
+                .filter(|ip| is_usable_direct_ip(*ip) && !failed_first.contains(ip))
+                .collect();
+            if !retry_candidates.is_empty() {
+                let (stream2, _) =
+                    dial_direct_candidates(&retry_candidates, port, target, smart_dns).await;
+                if let Some(s) = stream2 {
+                    return Ok(s);
+                }
             }
         }
+
+        // Avoid sending an already-failed direct IP into `vela-dpi`; pass the original target.
+        return dial_socks5_addr(upstream_socks5, target).await;
     }
 
+    dial_socks5_addr(upstream_socks5, &resolved.primary).await
+}
+
+/// Connects to an upstream SOCKS5 server (`vela-dpi`, WARP MASQUE or a custom one) and issues
+/// a TCP CONNECT for `target` (IP or domain name, resolved remotely by the upstream).
+async fn dial_socks5_addr(
+    upstream_socks5: SocketAddr,
+    target: &ProxyTarget,
+) -> io::Result<TcpStream> {
     let mut up = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(upstream_socks5))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream SOCKS5 connect timeout"))??;
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "upstream SOCKS5 connect timeout")
+        })??;
     let _ = up.set_nodelay(true);
 
     // 1. SOCKS5 greeting: VER=5, NMETHODS=1, NO_AUTH=0
@@ -271,7 +451,7 @@ async fn dial_upstream_socks5(
     // 2. SOCKS5 TCP CONNECT request
     let mut req = Vec::with_capacity(32);
     req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    match resolved {
+    match target {
         ProxyTarget::Ip(IpAddr::V4(v4), port) => {
             req.push(0x01);
             req.extend_from_slice(&v4.octets());
@@ -316,7 +496,10 @@ async fn dial_upstream_socks5(
             tokio::time::timeout(HANDSHAKE_TIMEOUT, up.read_exact(&mut l))
                 .await
                 .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "upstream SOCKS5 domain len timeout")
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "upstream SOCKS5 domain len timeout",
+                    )
                 })??;
             l[0] as usize + 2
         }
@@ -334,10 +517,49 @@ async fn dial_upstream_socks5(
     Ok(up)
 }
 
+async fn socks5_userpass_auth(client: &mut TcpStream, auth: &ProxyAuth) -> io::Result<()> {
+    let mut head = [0u8; 2];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut head))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 auth header timeout"))??;
+    if head[0] != 0x01 {
+        let _ = client.write_all(&[0x01, 0x01]).await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported SOCKS5 auth version",
+        ));
+    }
+    let ulen = head[1] as usize;
+    let mut uname = vec![0u8; ulen];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut uname))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 username timeout"))??;
+    let mut plen_b = [0u8; 1];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut plen_b))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 password len timeout"))??;
+    let mut pass = vec![0u8; plen_b[0] as usize];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut pass))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 password timeout"))??;
+    if auth_matches(auth, &uname, &pass) {
+        client.write_all(&[0x01, 0x00]).await?;
+        client.flush().await?;
+        Ok(())
+    } else {
+        let _ = client.write_all(&[0x01, 0x01]).await;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SOCKS5 username/password rejected",
+        ))
+    }
+}
+
 async fn handle_socks5(
     mut client: TcpStream,
     upstream_socks5: SocketAddr,
     smart_dns: Option<MixedSmartDns>,
+    auth: Option<ProxyAuth>,
 ) -> io::Result<()> {
     let mut nmethods_b = [0u8; 1];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut nmethods_b))
@@ -345,26 +567,42 @@ async fn handle_socks5(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 nmethods timeout"))??;
     let nmethods = nmethods_b[0] as usize;
     if nmethods == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "0 SOCKS5 methods"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "0 SOCKS5 methods",
+        ));
     }
     let mut methods = vec![0u8; nmethods];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut methods))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 methods timeout"))??;
-    if !methods.contains(&0x00) {
-        let _ = client.write_all(&[0x05, 0xFF]).await;
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SOCKS5 NO_AUTH not offered",
-        ));
+    if let Some(auth) = auth.as_ref() {
+        if !methods.contains(&0x02) {
+            let _ = client.write_all(&[0x05, 0xFF]).await;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 username/password auth not offered",
+            ));
+        }
+        client.write_all(&[0x05, 0x02]).await?;
+        client.flush().await?;
+        socks5_userpass_auth(&mut client, auth).await?;
+    } else {
+        if !methods.contains(&0x00) {
+            let _ = client.write_all(&[0x05, 0xFF]).await;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 NO_AUTH not offered",
+            ));
+        }
+        client.write_all(&[0x05, 0x00]).await?;
     }
-    client.write_all(&[0x05, 0x00]).await?;
 
     let mut req_head = [0u8; 4];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut req_head))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 request timeout"))??;
-    if req_head[0] != 0x05 || req_head[1] != 0x01 {
+    if req_head[0] != 0x05 || !matches!(req_head[1], 0x01 | 0x03) {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
@@ -389,7 +627,9 @@ async fn handle_socks5(
             let mut l = [0u8; 1];
             tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut l))
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 domain len timeout"))??;
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 domain len timeout")
+                })??;
             let dlen = l[0] as usize;
             if dlen == 0 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "empty domain"));
@@ -423,21 +663,196 @@ async fn handle_socks5(
         }
     };
 
-    let mut upstream = match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
-        Ok(u) => u,
-        Err(err) => {
-            let _ = client
-                .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await;
-            return Err(err);
-        }
-    };
+    if req_head[1] == 0x03 {
+        return handle_socks5_udp_associate(client, smart_dns).await;
+    }
+
+    let mut upstream =
+        match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
+            Ok(u) => u,
+            Err(err) => {
+                let _ = client
+                    .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return Err(err);
+            }
+        };
 
     client
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     client.flush().await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+/// Parses a SOCKS5 UDP request datagram (`RSV(2) FRAG ATYP DST.ADDR DST.PORT DATA`).
+/// Fragmented datagrams (`FRAG != 0`) are rejected.
+fn parse_socks5_udp_request(buf: &[u8]) -> Option<(ProxyTarget, usize)> {
+    if buf.len() < 7 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return None;
+    }
+    match buf[3] {
+        0x01 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+            let port = u16::from_be_bytes([buf[8], buf[9]]);
+            Some((ProxyTarget::Ip(IpAddr::V4(ip), port), 10))
+        }
+        0x04 => {
+            if buf.len() < 22 {
+                return None;
+            }
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&buf[4..20]);
+            let port = u16::from_be_bytes([buf[20], buf[21]]);
+            Some((ProxyTarget::Ip(IpAddr::V6(Ipv6Addr::from(oct)), port), 22))
+        }
+        0x03 => {
+            let dlen = buf[4] as usize;
+            let header_len = 5 + dlen + 2;
+            if dlen == 0 || buf.len() < header_len {
+                return None;
+            }
+            let host = String::from_utf8_lossy(&buf[5..5 + dlen]).into_owned();
+            let port = u16::from_be_bytes([buf[5 + dlen], buf[6 + dlen]]);
+            Some((ProxyTarget::Domain(host, port), header_len))
+        }
+        _ => None,
+    }
+}
+
+fn write_socks5_addr(addr: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out.push(0x04);
+            out.extend_from_slice(&v6.octets());
+        }
+    }
+    out.extend_from_slice(&addr.port().to_be_bytes());
+    out
+}
+
+fn build_socks5_udp_header(addr: SocketAddr) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00, 0x00];
+    out.extend_from_slice(&write_socks5_addr(addr));
+    out
+}
+
+async fn resolve_udp_target(
+    target: ProxyTarget,
+    smart_dns: Option<&MixedSmartDns>,
+) -> io::Result<SocketAddr> {
+    let resolved = resolve_via_smart_dns(&target, smart_dns).await.primary;
+    match resolved {
+        ProxyTarget::Ip(ip, port) => Ok(SocketAddr::new(ip, port)),
+        ProxyTarget::Domain(host, port) => {
+            let mut addrs = tokio::time::timeout(
+                SMART_DNS_TIMEOUT,
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP target DNS timeout"))??
+            .collect::<Vec<_>>();
+            addrs.drain(..).next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "UDP target resolved to no addresses",
+                )
+            })
+        }
+    }
+}
+
+/// RFC 1928 UDP ASSOCIATE relay. Datagrams are relayed directly (not through the DPI TCP
+/// desynchronizer); domain targets are resolved through Smart-DNS when available. The association
+/// lives as long as the TCP control connection stays open (idle timeout 300 s).
+async fn handle_socks5_udp_associate(
+    mut client: TcpStream,
+    smart_dns: Option<MixedSmartDns>,
+) -> io::Result<()> {
+    use tokio::net::UdpSocket;
+
+    let local_ip = client.local_addr()?.ip();
+    let tcp_peer_ip = client.peer_addr()?.ip();
+    let std_sock = std::net::UdpSocket::bind(SocketAddr::new(local_ip, 0))?;
+    #[cfg(unix)]
+    if !local_ip.is_loopback() {
+        use std::os::fd::AsRawFd;
+        if !vela_dpi::protect_fd_if_needed(std_sock.as_raw_fd()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socket protector rejected UDP relay socket",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    if !local_ip.is_loopback() {
+        use std::os::windows::io::AsRawSocket;
+        let _ =
+            vela_dpi::protect_win_socket_if_needed(std_sock.as_raw_socket(), local_ip.is_ipv6());
+    }
+    std_sock.set_nonblocking(true)?;
+    let udp = UdpSocket::from_std(std_sock)?;
+    let relay_addr = udp.local_addr()?;
+
+    let mut reply = vec![0x05, 0x00, 0x00];
+    reply.extend_from_slice(&write_socks5_addr(relay_addr));
+    client.write_all(&reply).await?;
+    client.flush().await?;
+
+    let mut client_udp_addr: Option<SocketAddr> = None;
+    let mut tcp_buf = [0u8; 64];
+    let mut udp_buf = vec![0u8; 65_536];
+    let idle = Duration::from_secs(300);
+    loop {
+        let step = tokio::time::timeout(idle, async {
+            tokio::select! {
+                tcp_res = client.read(&mut tcp_buf) => {
+                    match tcp_res {
+                        Ok(0) | Err(_) => false,
+                        Ok(_) => true,
+                    }
+                }
+                recv_res = udp.recv_from(&mut udp_buf) => {
+                    let Ok((n, src)) = recv_res else { return true; };
+                    if let Some(ca) = client_udp_addr {
+                        if src == ca {
+                            if let Some((target, offset)) = parse_socks5_udp_request(&udp_buf[..n])
+                                && let Ok(dst) = resolve_udp_target(target, smart_dns.as_ref()).await
+                            {
+                                let _ = udp.send_to(&udp_buf[offset..n], dst).await;
+                            }
+                        } else {
+                            let mut out = build_socks5_udp_header(src);
+                            out.extend_from_slice(&udp_buf[..n]);
+                            let _ = udp.send_to(&out, ca).await;
+                        }
+                    } else if src.ip() == tcp_peer_ip {
+                        client_udp_addr = Some(src);
+                        if let Some((target, offset)) = parse_socks5_udp_request(&udp_buf[..n])
+                            && let Ok(dst) = resolve_udp_target(target, smart_dns.as_ref()).await
+                        {
+                            let _ = udp.send_to(&udp_buf[offset..n], dst).await;
+                        }
+                    }
+                    true
+                }
+            }
+        })
+        .await;
+        match step {
+            Ok(true) => {}
+            Ok(false) | Err(_) => break,
+        }
+    }
     Ok(())
 }
 
@@ -490,13 +905,14 @@ async fn handle_socks4(
         ProxyTarget::Ip(IpAddr::V4(Ipv4Addr::from(ip_bytes)), port)
     };
 
-    let mut upstream = match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
-        Ok(u) => u,
-        Err(err) => {
-            let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
-            return Err(err);
-        }
-    };
+    let mut upstream =
+        match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
+            Ok(u) => u,
+            Err(err) => {
+                let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
+                return Err(err);
+            }
+        };
 
     client.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).await?;
     client.flush().await?;
@@ -553,6 +969,7 @@ fn parse_plain_http_request(header_text: &str) -> Option<(ProxyTarget, String)> 
             }
             if name.eq_ignore_ascii_case("proxy-connection")
                 || name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("connection")
             {
                 continue;
             }
@@ -587,15 +1004,51 @@ fn parse_plain_http_request(header_text: &str) -> Option<(ProxyTarget, String)> 
         rewritten.push_str(h);
         rewritten.push_str("\r\n");
     }
-    rewritten.push_str("\r\n");
+    // Only the first request on a plain-HTTP proxy connection is parsed/rewritten, so force
+    // `Connection: close` and let the client open a fresh connection for the next request.
+    rewritten.push_str("Connection: close\r\n\r\n");
     Some((target, rewritten))
 }
+
+fn http_auth_ok(header_text: &str, auth: Option<&ProxyAuth>) -> bool {
+    let Some(auth) = auth else {
+        return true;
+    };
+    let mut expected = Vec::with_capacity(auth.username.len() + auth.password.len() + 1);
+    expected.extend_from_slice(auth.username.as_bytes());
+    expected.push(b':');
+    expected.extend_from_slice(auth.password.as_bytes());
+    for line in header_text.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            let val = val.trim();
+            let Some((scheme, token)) = val.split_once(' ') else {
+                continue;
+            };
+            if !scheme.eq_ignore_ascii_case("basic") {
+                continue;
+            }
+            let Ok(decoded) = BASE64.decode(token.trim()) else {
+                continue;
+            };
+            if constant_time_eq(&decoded, &expected) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const PROXY_AUTH_REQUIRED_RESPONSE: &[u8] =
+    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Mila YO\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 async fn handle_http(
     mut client: TcpStream,
     first_byte: u8,
     upstream_socks5: SocketAddr,
     smart_dns: Option<MixedSmartDns>,
+    auth: Option<ProxyAuth>,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(2048);
     buf.push(first_byte);
@@ -606,7 +1059,9 @@ async fn handle_http(
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             let _ = client
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -623,6 +1078,13 @@ async fn handle_http(
     };
 
     let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    if !http_auth_ok(&header_text, auth.as_ref()) {
+        let _ = client.write_all(PROXY_AUTH_REQUIRED_RESPONSE).await;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "HTTP proxy authentication required",
+        ));
+    }
     let first_line = header_text.split("\r\n").next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -638,15 +1100,16 @@ async fn handle_http(
                 "invalid HTTP CONNECT target",
             ));
         };
-        let mut upstream = match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
-            Ok(u) => u,
-            Err(err) => {
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await;
-                return Err(err);
-            }
-        };
+        let mut upstream =
+            match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
+                Ok(u) => u,
+                Err(err) => {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return Err(err);
+                }
+            };
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
@@ -666,15 +1129,16 @@ async fn handle_http(
                 "invalid plain HTTP proxy request",
             ));
         };
-        let mut upstream = match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
-            Ok(u) => u,
-            Err(err) => {
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await;
-                return Err(err);
-            }
-        };
+        let mut upstream =
+            match dial_upstream_socks5(upstream_socks5, &target, smart_dns.as_ref()).await {
+                Ok(u) => u,
+                Err(err) => {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return Err(err);
+                }
+            };
         upstream.write_all(rewritten_headers.as_bytes()).await?;
         if header_end < buf.len() {
             upstream.write_all(&buf[header_end..]).await?;
@@ -733,7 +1197,10 @@ mod tests {
                         .await;
                     let mut payload = [0u8; 256];
                     if let Ok(n) = s.read(&mut payload).await {
-                        let reply = format!("UP={target_desc}|{}", String::from_utf8_lossy(&payload[..n]));
+                        let reply = format!(
+                            "UP={target_desc}|{}",
+                            String::from_utf8_lossy(&payload[..n])
+                        );
                         let _ = s.write_all(reply.as_bytes()).await;
                     }
                 });
@@ -745,7 +1212,7 @@ mod tests {
     #[tokio::test]
     async fn supports_http_connect_plain_http_socks4a_and_socks5() {
         let (up_addr, up_handle) = spawn_mock_socks5_echo().await;
-        let proxy = MixedProxyServer::start("127.0.0.1", 0, up_addr, None)
+        let proxy = MixedProxyServer::start("127.0.0.1", 0, up_addr, None, None)
             .await
             .unwrap();
         let paddr = proxy.bind_addr();
@@ -824,6 +1291,7 @@ mod tests {
             resolver: Arc::clone(&resolver),
             direct_ai_bypass: true,
             direct_game_bypass: false,
+            bypass_domains: Vec::new(),
         };
         assert!(should_bypass_dpi("Gemini.Google.Com.", &ai_only));
         assert!(should_bypass_dpi("chatgpt.com", &ai_only));
@@ -832,12 +1300,24 @@ mod tests {
         assert!(!should_bypass_dpi("brawlstars.com", &ai_only));
 
         let game_only = MixedSmartDns {
-            resolver,
+            resolver: Arc::clone(&resolver),
             direct_ai_bypass: false,
             direct_game_bypass: true,
+            bypass_domains: Vec::new(),
         };
         assert!(!should_bypass_dpi("gemini.google.com", &game_only));
         assert!(should_bypass_dpi("brawlstars.com", &game_only));
+
+        let custom = MixedSmartDns {
+            resolver,
+            direct_ai_bypass: false,
+            direct_game_bypass: false,
+            bypass_domains: vec!["sberbank.ru".to_owned(), "*.gosuslugi.ru".to_owned()],
+        };
+        assert!(should_bypass_dpi("sberbank.ru", &custom));
+        assert!(should_bypass_dpi("online.sberbank.ru.", &custom));
+        assert!(should_bypass_dpi("lk.gosuslugi.ru", &custom));
+        assert!(!should_bypass_dpi("notsberbank.ru", &custom));
     }
 
     #[test]
@@ -846,5 +1326,177 @@ mod tests {
         let (target, rewritten) = parse_plain_http_request(raw).expect("valid request");
         assert_eq!(target, ProxyTarget::Domain("example.com".to_owned(), 80));
         assert!(rewritten.starts_with("GET /?a=1&b=2 HTTP/1.1\r\n"));
+        assert!(rewritten.ends_with("Connection: close\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn refuses_non_loopback_bind_without_authentication() {
+        let up: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let err = MixedProxyServer::start("0.0.0.0", 0, up, None, None)
+            .await
+            .err()
+            .expect("non-loopback bind without auth must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn enforces_socks5_and_http_basic_authentication() {
+        let (up_addr, up_handle) = spawn_mock_socks5_echo().await;
+        let auth = ProxyAuth {
+            username: "milayo".to_owned(),
+            password: "s3cret".to_owned(),
+        };
+        let proxy = MixedProxyServer::start("127.0.0.1", 0, up_addr, None, Some(auth))
+            .await
+            .unwrap();
+        let paddr = proxy.bind_addr();
+
+        // SOCKS5 without username/password method is rejected.
+        {
+            let mut c = TcpStream::connect(paddr).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0xFF]);
+        }
+
+        // SOCKS5 with RFC 1929 credentials succeeds.
+        {
+            let mut c = TcpStream::connect(paddr).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+            let mut auth_pkt = vec![0x01, 6];
+            auth_pkt.extend_from_slice(b"milayo");
+            auth_pkt.push(6);
+            auth_pkt.extend_from_slice(b"s3cret");
+            c.write_all(&auth_pkt).await.unwrap();
+            let mut ar = [0u8; 2];
+            c.read_exact(&mut ar).await.unwrap();
+            assert_eq!(ar, [0x01, 0x00]);
+            c.write_all(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xBB])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            c.write_all(b"AUTH").await.unwrap();
+            let mut out = [0u8; 64];
+            let n = c.read(&mut out).await.unwrap();
+            assert_eq!(&out[..n], b"UP=1.1.1.1:443|AUTH");
+        }
+
+        // HTTP CONNECT without Proxy-Authorization -> 407.
+        {
+            let mut c = TcpStream::connect(paddr).await.unwrap();
+            c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = [0u8; 256];
+            let n = c.read(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp[..n]);
+            assert!(text.starts_with("HTTP/1.1 407"), "unexpected: {text}");
+            assert!(text.contains("Proxy-Authenticate: Basic"));
+        }
+
+        // HTTP CONNECT with valid Basic credentials succeeds.
+        {
+            let mut c = TcpStream::connect(paddr).await.unwrap();
+            let cred = BASE64.encode("milayo:s3cret");
+            let req = format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {cred}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = [0u8; 64];
+            let n = c.read(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+        }
+
+        proxy.stop().await;
+        up_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn reports_busy_port_instead_of_silent_fallback() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        let upstream: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let err = MixedProxyServer::start("127.0.0.1", port, upstream, None, None)
+            .await
+            .err()
+            .expect("busy port must fail");
+        assert!(err.to_string().contains("unavailable"), "err: {err}");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn supports_socks5_udp_associate_relay() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            if let Ok((n, src)) = echo.recv_from(&mut b).await {
+                let _ = echo.send_to(&b[..n], src).await;
+            }
+        });
+        let upstream: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let proxy = MixedProxyServer::start("127.0.0.1", 0, upstream, None, None)
+            .await
+            .unwrap();
+        let paddr = proxy.bind_addr();
+        let mut c = TcpStream::connect(paddr).await.unwrap();
+        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        c.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+        assert_eq!(rep[3], 0x01);
+        let relay = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7])),
+            u16::from_be_bytes([rep[8], rep[9]]),
+        );
+        let cli = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(b"PING-UDP");
+        cli.send_to(&pkt, relay).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), cli.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..4], &[0, 0, 0, 1]);
+        assert_eq!(&buf[10..n], b"PING-UDP");
+
+        drop(c);
+        proxy.stop().await;
+        let _ = echo_task.await;
+    }
+
+    #[tokio::test]
+    async fn direct_candidates_fail_over_to_second_reachable_ip() {
+        // Bind a local listener on an ephemeral port; first candidate is an unreachable port on
+        // loopback (simulated dead IP) and second is the live listener.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move { listener.accept().await.ok() });
+        let target = ProxyTarget::Domain("gemini.google.com".to_owned(), live_port);
+        // 127.0.0.2:live_port is unreachable (listener bound only to 127.0.0.1), so candidate #1
+        // fails fast and candidate #2 (127.0.0.1) succeeds.
+        let candidates = [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let (stream, failed) = dial_direct_candidates(&candidates, live_port, &target, None).await;
+        assert!(stream.is_some(), "expected failover to second candidate");
+        assert_eq!(failed, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))]);
+        drop(stream);
+        let _ = accept_task.await;
     }
 }

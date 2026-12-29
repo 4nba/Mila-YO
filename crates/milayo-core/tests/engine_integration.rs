@@ -25,10 +25,8 @@ async fn http_request(addr: SocketAddr, req: &str) -> (u16, String, String) {
 
 #[tokio::test]
 async fn engine_starts_dpi_dns_tg_proxy_and_control_api_cleanly() {
-    let store_path = std::env::temp_dir().join(format!(
-        "milayo-test-triplets-{}.tsv",
-        std::process::id()
-    ));
+    let store_path =
+        std::env::temp_dir().join(format!("milayo-test-triplets-{}.tsv", std::process::id()));
     let _ = std::fs::remove_file(&store_path);
 
     let cfg = MilaConfig {
@@ -100,22 +98,35 @@ async fn engine_starts_dpi_dns_tg_proxy_and_control_api_cleanly() {
 
     // 4. Fragmented TCP POST /dpi/dsl (headers and body sent in separate packets)
     let dsl = "-r1+s -s0+s -s0+sm";
-    let mut stream = TcpStream::connect(api_addr).await.expect("connect fragmented");
+    let mut stream = TcpStream::connect(api_addr)
+        .await
+        .expect("connect fragmented");
     let headers = format!(
         "POST /dpi/dsl HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         dsl.len()
     );
-    stream.write_all(headers.as_bytes()).await.expect("write headers");
+    stream
+        .write_all(headers.as_bytes())
+        .await
+        .expect("write headers");
     stream.flush().await.expect("flush headers");
     tokio::time::sleep(Duration::from_millis(30)).await;
     stream.write_all(dsl.as_bytes()).await.expect("write body");
     stream.flush().await.expect("flush body");
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read fragmented resp");
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .expect("read fragmented resp");
     let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n").expect("fragmented http framing");
-    assert!(head.starts_with("HTTP/1.1 200 OK"), "unexpected status: {head}");
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .expect("fragmented http framing");
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "unexpected status: {head}"
+    );
     let resp: serde_json::Value = serde_json::from_str(body).expect("dsl json");
     assert_eq!(resp["ok"], true);
     assert_eq!(resp["mode"], "manual_dsl");
@@ -126,8 +137,97 @@ async fn engine_starts_dpi_dns_tg_proxy_and_control_api_cleanly() {
 }
 
 #[tokio::test]
+async fn control_api_requires_token_and_redacts_tg_secret() {
+    let store_path = std::env::temp_dir().join(format!(
+        "milayo-test-token-triplets-{}.tsv",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&store_path);
+    let secret = "0123456789abcdef0123456789abcdef";
+    let cfg = MilaConfig {
+        socks_bind_host: "127.0.0.1".to_owned(),
+        socks_port: 0,
+        dns_bind_addr: None,
+        api_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        api_token: Some("secret-token".to_owned()),
+        tg_proxy: Some(TgProxyConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: Some(secret.to_owned()),
+            socks_port: None,
+            default_domains: false,
+            extra_args: None,
+        }),
+        masque: None,
+        autopilot_enabled: false,
+        store_path: store_path.clone(),
+        ..MilaConfig::default()
+    };
+    let engine = MilaEngine::new(cfg);
+    let endpoints = engine
+        .start()
+        .await
+        .expect("start MilaEngine with API token");
+    let api_addr = endpoints.api_addr.expect("control api addr");
+
+    // /health stays open.
+    let (code, _, _) = http_request(
+        api_addr,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    // /status requires the token.
+    let (code, _, body) = http_request(
+        api_addr,
+        "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 401, "body: {body}");
+
+    // /status with Bearer token succeeds and never exposes the MTProto secret.
+    let (code, _, body) = http_request(
+        api_addr,
+        "GET /status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 200, "body: {body}");
+    let status: serde_json::Value = serde_json::from_str(&body).expect("status json");
+    let link = status["tg_proxy"]["tgLink"].as_str().unwrap_or("");
+    assert!(
+        link.contains("redacted"),
+        "tgLink must be redacted, got {link}"
+    );
+    assert!(!body.contains(secret), "status leaked the tg secret");
+
+    // Wrong token is rejected.
+    let (code, _, _) = http_request(
+        api_addr,
+        "GET /status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 401);
+
+    // Mutating endpoint accepts the X-MilaYo-Token header.
+    let (code, _, body) = http_request(
+        api_addr,
+        "POST /dpi/dsl HTTP/1.1\r\nHost: localhost\r\nX-MilaYo-Token: secret-token\r\nContent-Length: 4\r\nConnection: close\r\n\r\n-s1 ",
+    )
+    .await;
+    assert_eq!(code, 200, "body: {body}");
+    let resp: serde_json::Value = serde_json::from_str(&body).expect("dsl json");
+    assert_eq!(resp["ok"], true);
+    assert!(resp["windows_warnings"].is_array());
+
+    engine.stop().await;
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[tokio::test]
 async fn engine_rolls_back_cleanly_on_api_port_conflict() {
-    let blocker = TcpListener::bind("127.0.0.1:0").await.expect("bind blocker");
+    let blocker = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind blocker");
     let blocked_addr = blocker.local_addr().unwrap();
 
     let cfg = MilaConfig {

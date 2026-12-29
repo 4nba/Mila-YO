@@ -23,12 +23,23 @@ pub struct ControlApiServer {
 }
 
 impl ControlApiServer {
-    pub async fn start(bind_addr: SocketAddr, engine: Arc<MilaEngine>) -> io::Result<Self> {
+    pub async fn start(
+        bind_addr: SocketAddr,
+        engine: Arc<MilaEngine>,
+        token: Option<String>,
+    ) -> io::Result<Self> {
+        if !bind_addr.ip().is_loopback() && token.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to expose the control API on a non-loopback address without an API token",
+            ));
+        }
         let listener = TcpListener::bind(bind_addr).await?;
         let actual_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let token = Arc::new(token.filter(|t| !t.trim().is_empty()));
 
-        info!(%actual_addr, "Mila YO HTTP control API listening");
+        info!(%actual_addr, auth = token.is_some(), "Mila YO HTTP control API listening");
 
         let task = tokio::spawn(async move {
             let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CLIENTS));
@@ -48,9 +59,10 @@ impl ControlApiServer {
                                     continue;
                                 };
                                 let eng = Arc::clone(&engine);
+                                let token = Arc::clone(&token);
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    if let Err(err) = handle_http_client(stream, eng).await {
+                                    if let Err(err) = handle_http_client(stream, eng, token).await {
                                         debug!(%peer, %err, "control API connection closed with error");
                                     }
                                 });
@@ -86,6 +98,8 @@ struct ParsedHttpRequest {
     method: String,
     path: String,
     origin: Option<String>,
+    authorization: Option<String>,
+    token_header: Option<String>,
     body: String,
 }
 
@@ -137,6 +151,8 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
 
     let mut content_length: usize = 0;
     let mut origin: Option<String> = None;
+    let mut authorization: Option<String> = None;
+    let mut token_header: Option<String> = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
@@ -153,6 +169,16 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     origin = Some(trimmed.to_owned());
+                }
+            } else if name.eq_ignore_ascii_case("authorization") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    authorization = Some(trimmed.to_owned());
+                }
+            } else if name.eq_ignore_ascii_case("x-milayo-token") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    token_header = Some(trimmed.to_owned());
                 }
             }
         }
@@ -188,8 +214,38 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
         method,
         path,
         origin,
+        authorization,
+        token_header,
         body,
     }))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn token_matches(req: &ParsedHttpRequest, token: &str) -> bool {
+    let expected = token.trim().as_bytes();
+    if let Some(raw) = req.authorization.as_deref()
+        && let Some((scheme, value)) = raw.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && constant_time_eq(value.trim().as_bytes(), expected)
+    {
+        return true;
+    }
+    if let Some(raw) = req.token_header.as_deref()
+        && constant_time_eq(raw.trim().as_bytes(), expected)
+    {
+        return true;
+    }
+    false
 }
 
 fn is_allowed_local_origin(origin: &str) -> bool {
@@ -216,7 +272,11 @@ fn is_allowed_local_origin(origin: &str) -> bool {
     )
 }
 
-async fn handle_http_client(mut stream: TcpStream, engine: Arc<MilaEngine>) -> io::Result<()> {
+async fn handle_http_client(
+    mut stream: TcpStream,
+    engine: Arc<MilaEngine>,
+    token: Arc<Option<String>>,
+) -> io::Result<()> {
     let req = match read_http_request(&mut stream).await {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
@@ -247,6 +307,23 @@ async fn handle_http_client(mut stream: TcpStream, engine: Arc<MilaEngine>) -> i
         None => None,
     };
 
+    if req.method == "OPTIONS" {
+        return write_http_response(&mut stream, "204 No Content", allowed_cors_origin, "").await;
+    }
+
+    if let Some(expected) = token.as_ref()
+        && req.path != "/health"
+        && !token_matches(&req, expected)
+    {
+        return write_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            allowed_cors_origin,
+            "{\"ok\":false,\"error\":\"unauthorized\"}",
+        )
+        .await;
+    }
+
     let (status, payload) = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => ("200 OK", "{\"ok\":true,\"service\":\"milayo\"}".to_owned()),
         ("GET", "/status" | "/telemetry") => ("200 OK", engine.status_json()),
@@ -267,7 +344,6 @@ async fn handle_http_client(mut stream: TcpStream, engine: Arc<MilaEngine>) -> i
             let result_json = engine.set_custom_dsl(dsl_opt);
             ("200 OK", result_json)
         }
-        ("OPTIONS", _) => ("204 No Content", String::new()),
         _ => (
             "404 Not Found",
             "{\"ok\":false,\"error\":\"not_found\",\"endpoints\":[\"GET /health\",\"GET /status\",\"POST /autopilot/rescan\",\"POST /dpi/dsl\"]}".to_owned(),
@@ -285,7 +361,7 @@ async fn write_http_response(
 ) -> io::Result<()> {
     let cors_headers = match cors_origin {
         Some(origin) => format!(
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-MilaYo-Token\r\nVary: Origin\r\n"
         ),
         None => String::new(),
     };

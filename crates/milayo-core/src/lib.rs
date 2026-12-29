@@ -3,15 +3,25 @@ pub mod awg_conf;
 pub mod config;
 pub mod dns_server;
 pub mod doctor;
+pub mod dpi_notes;
+pub mod guard;
 pub mod masque;
+pub mod masque_reg;
+#[cfg(windows)]
+pub mod masque_tun;
 pub mod mixed_proxy;
 pub mod network_probe;
+pub mod network_profile;
+pub mod strategy_batch;
+pub mod strategy_catalog;
 #[cfg(windows)]
 pub mod sys_proxy;
 pub mod tg_proxy;
 #[cfg(windows)]
 pub mod tun_win;
 pub mod warpscout;
+#[cfg(windows)]
+pub mod windivert;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -25,9 +35,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use vela_autopilot::AutopilotController;
 use vela_dns::{SmartDnsConfig, SmartDnsResolver};
-use vela_dpi::{
-    DpiProfilePreset, DpiProxyController, DpiUserOverrides, set_dpi_user_overrides,
-};
+use vela_dpi::{DpiProfilePreset, DpiProxyController, DpiUserOverrides, set_dpi_user_overrides};
 
 use crate::api::ControlApiServer;
 use crate::config::MilaConfig;
@@ -65,20 +73,73 @@ pub struct MilaEngine {
     #[cfg(windows)]
     tun_runtime: Mutex<Option<WinTunRuntime>>,
     #[cfg(windows)]
+    masque_tun: Mutex<Option<crate::masque_tun::MasqueTunRuntime>>,
+    #[cfg(windows)]
     sys_proxy: Mutex<Option<WindowsSystemProxy>>,
     tick_shutdown: Mutex<Option<watch::Sender<bool>>>,
     tick_task: Mutex<Option<JoinHandle<()>>>,
     api_server: Mutex<Option<ControlApiServer>>,
+    network_key: Mutex<String>,
+    guard_path: std::path::PathBuf,
+    guard_watchdog_spawned: AtomicBool,
+}
+
+fn ai_dot_bootstrap_for_sni(sni: &str) -> Vec<std::net::Ipv4Addr> {
+    match sni.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "dns.malw.link" => Vec::new(),
+        "dns.magicdns.ru" => vec![
+            std::net::Ipv4Addr::new(109, 120, 187, 249),
+            std::net::Ipv4Addr::new(217, 144, 190, 216),
+        ],
+        "d.webshiftvpn.ru" => vec![std::net::Ipv4Addr::new(31, 31, 207, 68)],
+        "dns.bezmezhau.com" => vec![std::net::Ipv4Addr::new(143, 20, 64, 55)],
+        "dns.wlrus.cfd" => vec![
+            std::net::Ipv4Addr::new(138, 124, 254, 134),
+            std::net::Ipv4Addr::new(95, 85, 240, 254),
+        ],
+        "dns.zapret.moe" => vec![
+            std::net::Ipv4Addr::new(104, 21, 15, 208),
+            std::net::Ipv4Addr::new(172, 67, 164, 60),
+        ],
+        "dns.comss.one" => vec![
+            std::net::Ipv4Addr::new(91, 107, 124, 176),
+            std::net::Ipv4Addr::new(45, 8, 146, 108),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 impl MilaEngine {
     pub fn new(config: MilaConfig) -> Arc<Self> {
         init_crypto();
 
+        let ai_dot_sni = {
+            let trimmed = config.ai_dot_sni.trim();
+            if trimmed.is_empty() {
+                SmartDnsConfig::default().ai_dot_sni
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let ai_dot_bootstrap_v4 = ai_dot_bootstrap_for_sni(&ai_dot_sni);
+        let fallback_udp_ip = {
+            let trimmed = config.dns_fallback_ip.trim();
+            if trimmed.parse::<std::net::IpAddr>().is_ok() {
+                trimmed.to_owned()
+            } else {
+                SmartDnsConfig::default().fallback_udp_ip
+            }
+        };
         let smart_dns_cfg = SmartDnsConfig {
             ai_split_enabled: config.ai_smart_dns,
             game_dns_enabled: config.game_smart_dns,
             youtube_eu_doh_enabled: config.youtube_eu_doh,
+            doh_provider: config.dns_provider.trim().to_ascii_lowercase(),
+            custom_doh_url: config.custom_doh_url.trim().to_owned(),
+            ai_dot_sni,
+            ai_dot_bootstrap_v4,
+            fallback_udp_ip,
+            suppress_aaaa_and_https_svcb: config.suppress_aaaa,
             is_mobile: config.is_mobile_profile(),
             ..SmartDnsConfig::default()
         };
@@ -87,6 +148,8 @@ impl MilaEngine {
         let autopilot = Arc::new(AutopilotController::new());
         autopilot.update_dns_config(smart_dns_cfg.clone());
         let dns_resolver = Arc::new(SmartDnsResolver::new(smart_dns_cfg.clone()));
+        let guard_path = crate::guard::state_path_for_store(&config.store_path);
+        let resolved_network_key = crate::network_profile::resolve_network_key(&config.network_key);
 
         let engine = Arc::new(Self {
             autopilot_enabled: AtomicBool::new(
@@ -106,10 +169,15 @@ impl MilaEngine {
             #[cfg(windows)]
             tun_runtime: Mutex::new(None),
             #[cfg(windows)]
+            masque_tun: Mutex::new(None),
+            #[cfg(windows)]
             sys_proxy: Mutex::new(None),
             tick_shutdown: Mutex::new(None),
             tick_task: Mutex::new(None),
             api_server: Mutex::new(None),
+            network_key: Mutex::new(resolved_network_key),
+            guard_path,
+            guard_watchdog_spawned: AtomicBool::new(false),
         });
 
         // Wire Autopilot cascade callback -> DPI proxy & Windows TUN hot-swap
@@ -141,7 +209,10 @@ impl MilaEngine {
         {
             let eng_weak = Arc::downgrade(&engine);
             autopilot.set_diagnosis_callback(Arc::new(move |diag| {
-                info!(diagnosis = diag.as_str(), "Autopilot network diagnosis updated");
+                info!(
+                    diagnosis = diag.as_str(),
+                    "Autopilot network diagnosis updated"
+                );
                 #[cfg(windows)]
                 if let Some(eng) = eng_weak.upgrade()
                     && let Some(tun) = eng.tun_runtime.lock().as_ref()
@@ -187,6 +258,16 @@ impl MilaEngine {
         self.autopilot.lock().clone()
     }
 
+    pub fn current_network_key(&self) -> String {
+        self.network_key.lock().clone()
+    }
+
+    fn ensure_guard_watchdog(&self) {
+        if !self.guard_watchdog_spawned.swap(true, Ordering::AcqRel) {
+            crate::guard::spawn_watchdog(&self.guard_path);
+        }
+    }
+
     fn sample_combined_dpi_counters(&self) -> vela_dpi::DpiCounterSample {
         #[allow(unused_mut)]
         let mut s = self.dpi.sample_counters();
@@ -199,7 +280,9 @@ impl MilaEngine {
             s.tcp_reset_count = s.tcp_reset_count.saturating_add(t.tcp_reset_count);
             s.syn_timeout_count = s.syn_timeout_count.saturating_add(t.syn_timeout_count);
             s.tls_blackhole_count = s.tls_blackhole_count.saturating_add(t.tls_blackhole_count);
-            s.throttled_16kb_flows = s.throttled_16kb_flows.saturating_add(t.throttled_16kb_flows);
+            s.throttled_16kb_flows = s
+                .throttled_16kb_flows
+                .saturating_add(t.throttled_16kb_flows);
             s.rx_bytes = s.rx_bytes.saturating_add(t.rx_bytes);
             s.tx_bytes = s.tx_bytes.saturating_add(t.tx_bytes);
             for i in 0..4 {
@@ -226,6 +309,29 @@ impl MilaEngine {
         {
             let _ = std::fs::create_dir_all(parent);
         }
+        {
+            let host = self.config.socks_bind_host.trim();
+            let loopback = host.is_empty()
+                || host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if !loopback && self.config.socks_auth.is_none() {
+                anyhow::bail!(
+                    "refusing to bind the mixed proxy on non-loopback host '{host}' without authentication (set --socks-auth user:password or MilaConfig::socks_auth)"
+                );
+            }
+            if let Some(auth) = self.config.socks_auth.as_ref()
+                && (auth.username.trim().is_empty() || auth.password.is_empty())
+            {
+                anyhow::bail!("proxy authentication requires a non-empty username and password");
+            }
+        }
+        // TUN + WARP MASQUE is supported on Windows via the native `MasqueTunRuntime`
+        // (Wintun raw IP packets <-> usque TunnelSupervisor). On other platforms TUN is unavailable.
+        // Recover any global OS state (system proxy / NRPT / Wintun routes) left behind by a
+        // previous abnormal exit before installing new state.
+        if crate::guard::cleanup_state(&self.guard_path) {
+            warn!(path = %self.guard_path.display(), "recovered global OS state after previous abnormal exit");
+        }
 
         if let Some(dsl) = self.config.custom_dsl.as_deref()
             && !dsl.trim().is_empty()
@@ -244,12 +350,11 @@ impl MilaEngine {
         // 1. Start internal `vela-dpi` SOCKS5 on an ephemeral loopback port; the public
         //    mixed proxy (HTTP CONNECT + HTTP + SOCKS5 + SOCKS4a + Smart-DNS) fronts it.
         let dpi_ref = Arc::clone(&self.dpi);
-        let dpi_internal_port = tokio::task::spawn_blocking(move || {
-            dpi_ref.start("127.0.0.1", 0, preset, is_mobile)
-        })
-        .await
-        .context("DPI proxy start task panicked")?
-        .context("failed to start internal Vela DPI SOCKS5 server")?;
+        let dpi_internal_port =
+            tokio::task::spawn_blocking(move || dpi_ref.start("127.0.0.1", 0, preset, is_mobile))
+                .await
+                .context("DPI proxy start task panicked")?
+                .context("failed to start internal Vela DPI SOCKS5 server")?;
         let dpi_internal_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dpi_internal_port);
         info!(
             %dpi_internal_addr,
@@ -304,7 +409,21 @@ impl MilaEngine {
             None
         };
 
-        let masque_addr = if let Some(masque_cfg) = self.config.masque.as_ref() {
+        // In TUN mode with `masque: Some(_)` the MASQUE session is owned by `MasqueTunRuntime`
+        // (system-wide L3); only start the local MASQUE SOCKS5 server when TUN is not active.
+        let tun_owns_masque = {
+            #[cfg(windows)]
+            {
+                self.config.tun.is_some()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        let masque_addr = if tun_owns_masque {
+            None
+        } else if let Some(masque_cfg) = self.config.masque.as_ref() {
             let srv = MasqueSocksServer::start(masque_cfg)
                 .await
                 .context("failed to start Cloudflare WARP MASQUE proxy")?;
@@ -337,6 +456,7 @@ impl MilaEngine {
                     resolver: Arc::clone(&self.dns_resolver),
                     direct_ai_bypass: self.config.ai_smart_dns,
                     direct_game_bypass: self.config.game_smart_dns,
+                    bypass_domains: self.config.bypass_domains.clone(),
                 }),
             )
         };
@@ -345,6 +465,7 @@ impl MilaEngine {
             self.config.socks_port,
             mixed_upstream,
             mixed_dns,
+            self.config.socks_auth.clone(),
         )
         .await
         .context("failed to start unified local HTTP/SOCKS5 proxy")?;
@@ -352,7 +473,23 @@ impl MilaEngine {
         *self.mixed_proxy.lock() = Some(mixed_srv);
 
         #[cfg(windows)]
-        let tun_summary = if let Some(tun_cfg) = self.config.tun.as_ref() {
+        let tun_summary = if let Some(tun_cfg) = self.config.tun.as_ref()
+            && let Some(masque_cfg) = self.config.masque.as_ref()
+        {
+            self.ensure_guard_watchdog();
+            let rt =
+                crate::masque_tun::MasqueTunRuntime::start(masque_cfg, tun_cfg, &self.guard_path)
+                    .await
+                    .context("failed to start Windows L3 WARP MASQUE TUN router")?;
+            let summary = format!(
+                "{} (mode=masque-{}, physical_if={})",
+                rt.adapter_name(),
+                rt.transport(),
+                rt.physical_if_index()
+            );
+            *self.masque_tun.lock() = Some(rt);
+            Some(summary)
+        } else if let Some(tun_cfg) = self.config.tun.as_ref() {
             let mut dns_cfg = self.dns_config.lock().clone();
             dns_cfg.warp_split_enabled = tun_cfg.mode == crate::tun_win::TunMode::Hybrid;
             dns_cfg.custom_warp_split_domains = tun_cfg.custom_warp_split_domains.clone();
@@ -370,7 +507,8 @@ impl MilaEngine {
                 drop_quic_on_443: true,
                 dns_config: dns_cfg,
             };
-            let rt = WinTunRuntime::start(tun_cfg, router_cfg)
+            self.ensure_guard_watchdog();
+            let rt = WinTunRuntime::start(tun_cfg, router_cfg, &self.guard_path)
                 .await
                 .context("failed to start Windows L3 Wintun router")?;
             let summary = format!(
@@ -394,12 +532,19 @@ impl MilaEngine {
                 .store_path
                 .parent()
                 .map(|p| p.join("sys-proxy-backup.json"));
+            self.ensure_guard_watchdog();
+            let backup_for_guard = backup_path.clone();
             let guard = WindowsSystemProxy::enable_local_proxy(
                 &self.config.socks_bind_host,
                 mixed_bind_addr.port(),
                 backup_path,
             )
             .context("failed to enable Windows system HTTP/HTTPS proxy")?;
+            if let Some(path) = backup_for_guard {
+                crate::guard::update_state(&self.guard_path, |state| {
+                    state.backup_path = Some(path.display().to_string());
+                });
+            }
             let active = guard.active_server().to_owned();
             *self.sys_proxy.lock() = Some(guard);
             Some(active)
@@ -416,8 +561,13 @@ impl MilaEngine {
         let (tx, mut rx) = watch::channel(false);
         *self.tick_shutdown.lock() = Some(tx);
         let eng = Arc::clone(self);
+        let auto_network_key = {
+            let trimmed = self.config.network_key.trim();
+            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
+        };
         let tick_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3));
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
@@ -427,11 +577,34 @@ impl MilaEngine {
                         }
                     }
                     _ = interval.tick() => {
+                        tick_count = tick_count.wrapping_add(1);
                         if let Some(ap) = eng.autopilot() {
                             let sample = eng.sample_combined_dpi_counters();
                             let auto = eng.autopilot_enabled.load(Ordering::Acquire);
                             let snap = ap.tick_and_snapshot_json(sample, auto);
                             *eng.last_autopilot_json.lock() = snap;
+                        }
+                        // Poll Win32 WLAN/uplink state off the async worker threads every ~15s,
+                        // and only when the user did not pin an explicit `--network-key`.
+                        if auto_network_key
+                            && tick_count.is_multiple_of(5)
+                            && let Ok(Some(detected)) =
+                                tokio::task::spawn_blocking(crate::network_profile::detect_network_key)
+                                    .await
+                        {
+                            let changed = {
+                                let mut cur = eng.network_key.lock();
+                                if *cur != detected {
+                                    info!(from = %*cur, to = %detected, "Network change detected");
+                                    *cur = detected;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if changed && eng.autopilot_enabled.load(Ordering::Acquire) {
+                                eng.start_autopilot_probe(true);
+                            }
                         }
                     }
                 }
@@ -440,9 +613,10 @@ impl MilaEngine {
         *self.tick_task.lock() = Some(tick_handle);
 
         let api_addr = if let Some(bind_addr) = self.config.api_bind_addr {
-            let srv = ControlApiServer::start(bind_addr, Arc::clone(self))
-                .await
-                .with_context(|| format!("failed to start HTTP control API on {bind_addr}"))?;
+            let srv =
+                ControlApiServer::start(bind_addr, Arc::clone(self), self.config.api_token.clone())
+                    .await
+                    .with_context(|| format!("failed to start HTTP control API on {bind_addr}"))?;
             let actual = srv.bind_addr();
             *self.api_server.lock() = Some(srv);
             Some(actual)
@@ -464,8 +638,9 @@ impl MilaEngine {
     fn start_autopilot_probe(&self, force_rescan: bool) {
         let preset = self.config.resolve_preset();
         let is_mobile = self.config.is_mobile_profile();
+        let network_key = self.current_network_key();
         info!(
-            network = %self.config.network_key,
+            network = %network_key,
             isp_asn = %self.config.isp_asn,
             force_rescan,
             "Starting Vela Autopilot canary screening"
@@ -473,7 +648,7 @@ impl MilaEngine {
         if let Some(ap) = self.autopilot() {
             ap.start_probe(
                 &self.config.store_path,
-                &self.config.network_key,
+                &network_key,
                 &self.config.isp_asn,
                 is_mobile,
                 preset,
@@ -516,6 +691,7 @@ impl MilaEngine {
                             "mode": "manual_dsl",
                             "groups": parsed.groups.len(),
                             "warnings": parsed.warnings,
+                            "windows_warnings": crate::dpi_notes::windows_dpi_warnings(raw.trim()),
                         })
                         .to_string()
                     }
@@ -528,16 +704,21 @@ impl MilaEngine {
             }
             _ => {
                 set_dpi_user_overrides(DpiUserOverrides::default());
-                self.autopilot_enabled.store(true, Ordering::Release);
+                let autopilot_on = self.config.autopilot_enabled;
+                self.autopilot_enabled
+                    .store(autopilot_on, Ordering::Release);
                 self.dpi.reapply_dpi_config();
                 #[cfg(windows)]
                 if let Some(tun) = self.tun_runtime.lock().as_ref() {
                     tun.context().reapply_dpi_config();
                 }
-                self.start_autopilot_probe(false);
+                if autopilot_on {
+                    self.start_autopilot_probe(false);
+                }
                 serde_json::json!({
                     "ok": true,
                     "mode": "autopilot",
+                    "autopilot_enabled": autopilot_on,
                 })
                 .to_string()
             }
@@ -566,12 +747,13 @@ impl MilaEngine {
             .map(|m| m.snapshot_json())
             .unwrap_or_else(|| "{\"running\":false}".to_owned());
         #[cfg(windows)]
-        let tun_json = self
-            .tun_runtime
-            .lock()
-            .as_ref()
-            .map(|t| t.snapshot_json())
-            .unwrap_or_else(|| "{\"running\":false}".to_owned());
+        let tun_json = if let Some(t) = self.tun_runtime.lock().as_ref() {
+            t.snapshot_json()
+        } else if let Some(m) = self.masque_tun.lock().as_ref() {
+            m.snapshot_json()
+        } else {
+            "{\"running\":false}".to_owned()
+        };
         #[cfg(not(windows))]
         let tun_json = "{\"running\":false}".to_owned();
         #[cfg(windows)]
@@ -588,30 +770,30 @@ impl MilaEngine {
         let warpscout_found =
             crate::warpscout::find_warpscout_binary(self.config.warpscout_bin.as_deref())
                 .map(|p| p.display().to_string());
-        let warpscout_json =
-            serde_json::to_string(&warpscout_found).unwrap_or_else(|_| "null".to_owned());
 
-        format!(
-            "{{\"service\":\"Mila YO\",\"version\":\"{}\",\"dpi\":{},\"autopilot\":{},\"dns\":{},\"tg_proxy\":{},\"masque\":{},\"tun\":{},\"system_proxy\":{},\"warpscout\":{}}}",
-            env!("CARGO_PKG_VERSION"),
-            dpi_json,
-            autopilot_json,
-            dns_json,
-            tg_json,
-            masque_json,
-            tun_json,
-            sys_proxy_json,
-            warpscout_json,
-        )
+        let parse = |raw: String| {
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(serde_json::Value::Null)
+        };
+        serde_json::json!({
+            "service": "Mila YO",
+            "version": env!("CARGO_PKG_VERSION"),
+            "dpi": parse(dpi_json),
+            "autopilot": parse(autopilot_json),
+            "dns": parse(dns_json),
+            "tg_proxy": parse(tg_json),
+            "masque": parse(masque_json),
+            "tun": parse(tun_json),
+            "system_proxy": parse(sys_proxy_json),
+            "warpscout": warpscout_found,
+        })
+        .to_string()
     }
 
     pub fn probe_dsl_blocking(&self, raw_args: &str, timeout_ms: u64) -> String {
         match self.autopilot() {
-            Some(ap) => ap.probe_custom_strategy_json(
-                raw_args,
-                self.config.is_mobile_profile(),
-                timeout_ms,
-            ),
+            Some(ap) => {
+                ap.probe_custom_strategy_json(raw_args, self.config.is_mobile_profile(), timeout_ms)
+            }
             None => "{\"ok\":false,\"error\":\"engine_stopped\"}".to_owned(),
         }
     }
@@ -634,9 +816,16 @@ impl MilaEngine {
             if let Some(mut sp) = self.sys_proxy.lock().take() {
                 sp.restore();
             }
+            crate::guard::update_state(&self.guard_path, |state| {
+                state.backup_path = None;
+            });
             let tun = self.tun_runtime.lock().take();
             if let Some(tun) = tun {
                 tun.stop().await;
+            }
+            let masque_tun = self.masque_tun.lock().take();
+            if let Some(masque_tun) = masque_tun {
+                masque_tun.stop().await;
             }
         }
         let mixed = self.mixed_proxy.lock().take();
@@ -665,6 +854,11 @@ impl MilaEngine {
             dpi_ref.stop();
         })
         .await;
+        // Remove the guard file once every piece of global OS state has been restored.
+        let guard_path = self.guard_path.clone();
+        crate::guard::update_state(&guard_path, |state| {
+            *state = crate::guard::GuardState::default();
+        });
         info!("Mila YO engine stopped cleanly");
     }
 }

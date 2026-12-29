@@ -196,8 +196,7 @@ pub fn parse_awg_conf_str(raw: &str) -> Result<ParsedAwgConf> {
         unresolved_endpoint.is_none() || is_cf_hostname
     };
 
-    let has_custom_awg =
-        has_psk || s1 > 0 || s2 > 0 || h1 != 1 || h2 != 2 || h3 != 3 || h4 != 4;
+    let has_custom_awg = has_psk || s1 > 0 || s2 > 0 || h1 != 1 || h2 != 2 || h3 != 3 || h4 != 4;
     let is_cloudflare_anycast = is_cf_anycast && !has_custom_awg;
 
     let final_endpoints = if !endpoints.is_empty() {

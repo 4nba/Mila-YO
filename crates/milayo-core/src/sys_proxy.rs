@@ -17,8 +17,7 @@ use windows_sys::Win32::System::Registry::{
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-const DEFAULT_PROXY_OVERRIDE: &str =
-    "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;<local>";
+const DEFAULT_PROXY_OVERRIDE: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;<local>";
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -154,8 +153,18 @@ fn delete_value(hkey: HKEY, name: &str) {
 
 fn notify_wininet() {
     unsafe {
-        let _ = InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null(), 0);
-        let _ = InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
+        let _ = InternetSetOptionW(
+            std::ptr::null(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null(),
+            0,
+        );
+        let _ = InternetSetOptionW(
+            std::ptr::null(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null(),
+            0,
+        );
     }
 }
 
@@ -166,22 +175,15 @@ struct ProxySnapshot {
     proxy_override: Option<String>,
 }
 
-fn normalize_stale_self_snapshot(
-    mut snap: ProxySnapshot,
-    active_server: &str,
-) -> ProxySnapshot {
+fn normalize_stale_self_snapshot(mut snap: ProxySnapshot, active_server: &str) -> ProxySnapshot {
     let is_same_server = snap
         .proxy_server
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case(active_server));
-    let is_owned_loopback = snap
-        .proxy_server
-        .as_deref()
-        .is_some_and(|s| {
-            let low = s.to_ascii_lowercase();
-            low.starts_with("127.0.0.1:") || low.starts_with("socks=127.0.0.1:")
-        })
-        && snap.proxy_override.as_deref() == Some(DEFAULT_PROXY_OVERRIDE);
+    let is_owned_loopback = snap.proxy_server.as_deref().is_some_and(|s| {
+        let low = s.to_ascii_lowercase();
+        low.starts_with("127.0.0.1:") || low.starts_with("socks=127.0.0.1:")
+    }) && snap.proxy_override.as_deref() == Some(DEFAULT_PROXY_OVERRIDE);
 
     if is_same_server || is_owned_loopback {
         snap.proxy_enable = Some(0);
@@ -189,6 +191,23 @@ fn normalize_stale_self_snapshot(
         snap.proxy_override = None;
     }
     snap
+}
+
+fn local_proxy_listener_is_alive(server: &str) -> bool {
+    let Some((host, port)) = server.trim().rsplit_once(':') else {
+        return false;
+    };
+    if !matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    ) {
+        return false;
+    }
+    let Ok(port) = port.trim().parse::<u16>() else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok()
 }
 
 fn apply_snapshot_to_registry(snap: &ProxySnapshot) -> Result<()> {
@@ -273,11 +292,22 @@ impl WindowsSystemProxy {
     }
 
     /// Recovers Windows proxy settings if a previous session terminated abnormally
-    /// and left a backup snapshot behind.
+    /// and left a backup snapshot behind. Skips recovery when the registry currently points to a
+    /// live local proxy listener (another Mila YO instance is probably still running).
     pub fn recover_from_backup(backup_path: &Path) -> bool {
         let Ok(raw) = std::fs::read_to_string(backup_path) else {
             return false;
         };
+        if let Ok(key) = open_internet_settings(KEY_READ) {
+            let enable = read_dword(key.0, "ProxyEnable").unwrap_or(0);
+            if enable == 1
+                && let Some(server) = read_sz(key.0, "ProxyServer")
+                && local_proxy_listener_is_alive(&server)
+            {
+                info!(%server, "system proxy points to a live local listener; keeping backup for the owning instance");
+                return false;
+            }
+        }
         let snap = serde_json::from_str::<ProxySnapshot>(&raw).unwrap_or(ProxySnapshot {
             proxy_enable: Some(0),
             proxy_server: None,
@@ -328,6 +358,17 @@ impl Drop for WindowsSystemProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_live_loopback_proxy_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(local_proxy_listener_is_alive(&format!("127.0.0.1:{port}")));
+        assert!(!local_proxy_listener_is_alive("10.0.0.2:3128"));
+        assert!(!local_proxy_listener_is_alive("not-a-server"));
+        drop(listener);
+        assert!(!local_proxy_listener_is_alive(&format!("127.0.0.1:{port}")));
+    }
 
     #[test]
     fn normalizes_stale_self_proxy_snapshot_to_disabled() {

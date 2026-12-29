@@ -29,6 +29,61 @@ export interface DesktopSettings {
   bypass_domains: string;
   system_proxy: boolean;
   minimize_to_tray: boolean;
+  lan_user: string;
+  lan_pass: string;
+  autostart: boolean;
+  auto_connect: boolean;
+  hotkey_enabled: boolean;
+  dns_provider: string;
+  custom_doh_url: string;
+  ai_dot_sni: string;
+  dns_fallback_ip: string;
+  suppress_aaaa: boolean;
+  saved_strategies: SavedStrategy[];
+}
+
+export interface SavedStrategy {
+  id: string;
+  name: string;
+  dsl: string;
+}
+
+export interface StrategyTemplate {
+  id: string;
+  name: string;
+  description: string;
+  dsl: string;
+  source: string;
+  windows_warnings: string[];
+}
+
+export interface RemoteCatalog {
+  source_url: string;
+  fetched_at_unix: number;
+  entries: StrategyTemplate[];
+}
+
+export interface BatchStrategyResult {
+  index: number;
+  dsl: string;
+  ok: boolean;
+  handshake_ms: number;
+  total_ms: number;
+  rtt_ms: number;
+  domains_passed: number;
+  domains_total: number;
+  windows_warnings: string[];
+  error: string;
+  score: number;
+}
+
+export interface BatchTestReport {
+  results: BatchStrategyResult[];
+  tested: number;
+  ok_count: number;
+  best_dsl: string | null;
+  best_index: number | null;
+  elapsed_ms: number;
 }
 
 export interface DpiTelemetry {
@@ -139,6 +194,7 @@ export interface AppRuntimeState {
   api_addr: string | null;
   conflicting_tuns: string[];
   log_file_path: string;
+  api_token_path: string;
   status: EngineStatusPayload | null;
 }
 

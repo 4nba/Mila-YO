@@ -1,0 +1,68 @@
+diff --git a/rust-core/crates/vela-dns/src/lib.rs b/rust-core/crates/vela-dns/src/lib.rs
+--- a/rust-core/crates/vela-dns/src/lib.rs
++++ b/rust-core/crates/vela-dns/src/lib.rs
+@@ -484,13 +484,10 @@
+     }
+ 
+     #[test]
+-    fn youtube_eu_no_ecs_pool_uses_clean_eu_resolvers_and_webshift_ai_bootstrap() {
++    fn youtube_eu_no_ecs_pool_uses_clean_eu_resolvers_and_auto_ai_cascade() {
+         let cfg = SmartDnsConfig::default();
+-        assert_eq!(cfg.ai_dot_sni, "d.webshiftvpn.ru");
+-        assert_eq!(
+-            cfg.ai_dot_bootstrap_v4,
+-            vec![Ipv4Addr::new(31, 31, 207, 68)]
+-        );
++        assert_eq!(cfg.ai_dot_sni, "auto");
++        assert!(cfg.ai_dot_bootstrap_v4.is_empty());
+         let pool = resolver::youtube_eu_no_ecs_endpoints_for_test();
+         assert_eq!(pool.len(), 8);
+         assert_eq!(pool[0].0, "wikimedia-dns.org");
+diff --git a/rust-core/crates/vela-dns/src/resolver.rs b/rust-core/crates/vela-dns/src/resolver.rs
+--- a/rust-core/crates/vela-dns/src/resolver.rs
++++ b/rust-core/crates/vela-dns/src/resolver.rs
+@@ -224,8 +224,8 @@
+     fn default() -> Self {
+         Self {
+             ai_split_enabled: true,
+-            ai_dot_sni: "d.webshiftvpn.ru".into(),
+-            ai_dot_bootstrap_v4: vec![Ipv4Addr::new(31, 31, 207, 68)],
++            ai_dot_sni: "auto".into(),
++            ai_dot_bootstrap_v4: Vec::new(),
+             game_dns_enabled: true,
+             warp_dns_preset: "auto".into(),
+             fallback_udp_ip: "1.1.1.1".into(),
+@@ -503,6 +503,10 @@
+                 &format!("vela-dns: AI SNI-proxy {ip} marked dead for 5m; failing over"),
+             );
+         }
++    }
++
++    pub fn ai_split_enabled(&self) -> bool {
++        self.config.read().ai_split_enabled
+     }
+ 
+     pub fn is_ai_proxy_marked_dead(&self, ip: Ipv4Addr) -> bool {
+@@ -1360,17 +1364,18 @@
+             return Ok((resp, true));
+         }
+ 
+-        // Strict webshift-first priority: backups only fire when d.webshiftvpn.ru fails.
+-        // Live verified backups: magicdns (DoT) -> wlrus / zapret.moe (DoH) -> comss (last resort).
++        // MagicDNS-first priority (avoids shared webshift IP Google /sorry 429s while keeping
++        // webshift as immediate fallback). Live verified order:
++        // magicdns (DoT) -> webshift (DoT) -> wlrus / zapret.moe (DoH) -> comss (last resort).
+         if let Some(resp) = self
+-            .query_dot_pool_validated(query_pkt, qtype, WEBSHIFT_DOT, is_mobile)
++            .query_dot_pool_validated(query_pkt, qtype, MAGICDNS_DOT, is_mobile)
+             .await
+         {
+             return Ok((resp, true));
+         }
+ 
+         if let Some(resp) = self
+-            .query_dot_pool_validated(query_pkt, qtype, MAGICDNS_DOT, is_mobile)
++            .query_dot_pool_validated(query_pkt, qtype, WEBSHIFT_DOT, is_mobile)
+             .await
+         {
+             return Ok((resp, true));

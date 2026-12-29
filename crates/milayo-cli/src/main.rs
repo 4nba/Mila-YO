@@ -32,12 +32,15 @@ struct Cli {
 
 #[derive(Debug, Args)]
 struct RunArgs {
-    /// SOCKS5 bind host (use 0.0.0.0 to share across LAN)
+    /// Mixed proxy bind host (a non-loopback host such as 0.0.0.0 requires --socks-auth)
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
-    /// Preferred SOCKS5 TCP port
+    /// Preferred mixed proxy TCP port
     #[arg(long, default_value_t = 10808)]
     socks_port: u16,
+    /// Credentials for the mixed proxy (`user:password`); mandatory when --bind is non-loopback
+    #[arg(long, env = "MILAYO_SOCKS_AUTH")]
+    socks_auth: Option<String>,
     /// Local Smart-DNS UDP listen address (pass "off" to disable)
     #[arg(long, default_value = "127.0.0.1:1053")]
     dns: String,
@@ -65,6 +68,9 @@ struct RunArgs {
     /// Use HTTP/2 over TCP for WARP MASQUE (fallback when UDP is blocked)
     #[arg(long)]
     masque_http2: bool,
+    /// When HTTP/3 is preferred, probe QUIC first and fall back to HTTP/2 (TCP) automatically
+    #[arg(long)]
+    masque_auto_fallback: bool,
     /// Custom SNI for WARP MASQUE (e.g. discovered via `milayo warpscout -- find-sni`)
     #[arg(long, default_value = "consumer-masque.cloudflareclient.com")]
     masque_sni: String,
@@ -74,7 +80,7 @@ struct RunArgs {
     /// Enable Windows system-wide L3 Wintun router (requires Administrator rights)
     #[arg(long)]
     tun: bool,
-    /// Windows L3 TUN routing mode: hybrid | dpi | warp
+    /// Windows L3 TUN routing mode: hybrid | dpi | warp | masque (system-wide WARP MASQUE tunnel)
     #[arg(long, default_value = "hybrid")]
     tun_mode: String,
     /// Optional WireGuard / AmneziaWG .conf file for TUN hybrid/warp mode (auto-enrolls WARP if omitted)
@@ -95,6 +101,9 @@ struct RunArgs {
     /// Local HTTP JSON Control API listen address (pass "off" to disable)
     #[arg(long, default_value = "127.0.0.1:17890")]
     api: String,
+    /// Bearer token for the control API (`Authorization: Bearer <token>` or `X-MilaYo-Token`)
+    #[arg(long, env = "MILAYO_API_TOKEN")]
+    api_token: Option<String>,
     /// DPI preset: auto | home | mobile | aggressive16k
     #[arg(long, default_value = "home")]
     preset: String,
@@ -107,8 +116,8 @@ struct RunArgs {
     /// Force fresh canary rescan on startup
     #[arg(long)]
     force_rescan: bool,
-    /// Network key for ISP triplet caching
-    #[arg(long, default_value = "windows-lan")]
+    /// Network profile key for ISP triplet caching (`auto` = Wi-Fi SSID or uplink+gateway)
+    #[arg(long, default_value = "auto")]
     network_key: String,
     /// ISP ASN tag for triplet caching
     #[arg(long, default_value = "auto")]
@@ -116,6 +125,21 @@ struct RunArgs {
     /// Path to persistent Autopilot triplet store
     #[arg(long, default_value = "data/autopilot-triplets.tsv")]
     store: PathBuf,
+    /// Smart-DNS DoH provider: auto | adguard | yandex | comss | cloudflare | quad9 | google | malw | xbox | astracat | custom
+    #[arg(long, default_value = "auto")]
+    dns_provider: String,
+    /// Custom DoH URL (when --dns-provider custom)
+    #[arg(long, default_value = "")]
+    custom_doh_url: String,
+    /// AI Smart-DNS DoT SNI front (empty/"auto" = dns.magicdns.ru -> d.webshiftvpn.ru -> backups)
+    #[arg(long, default_value = "")]
+    ai_dot_sni: String,
+    /// Fallback plain-UDP DNS IP (empty = built-in 1.1.1.1)
+    #[arg(long, default_value = "")]
+    dns_fallback_ip: String,
+    /// Allow AAAA/HTTPS answers and IPv6 inside TUN (disables IPv6 sinkhole)
+    #[arg(long)]
+    allow_ipv6: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -185,6 +209,9 @@ enum Commands {
         /// Use HTTP/2 over TCP instead of HTTP/3 QUIC
         #[arg(long)]
         http2: bool,
+        /// Probe QUIC first and automatically fall back to HTTP/2 (TCP) when UDP is blocked
+        #[arg(long)]
+        auto_fallback: bool,
         /// Custom SNI address (e.g. from warpscout find-sni)
         #[arg(long, default_value = "consumer-masque.cloudflareclient.com")]
         sni: String,
@@ -242,6 +269,60 @@ enum Commands {
         /// Use mobile DPI profile
         #[arg(long)]
         mobile: bool,
+        /// Cache/reuse the WARP AWG identity at this path instead of enrolling a new one every run
+        #[arg(long)]
+        warp_identity: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List built-in DPI strategies (or fetch the remote proxytest_strategies.list catalog)
+    Strategies {
+        /// Fetch the remote ByeByeDPI catalog (jsDelivr -> GitHub fallback) instead of built-ins
+        #[arg(long)]
+        remote: bool,
+        /// Custom HTTPS URL of a remote strategy catalog (implies --remote)
+        #[arg(long)]
+        url: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Batch-test catalog strategies with the real Vela canary probe and rank the best ones
+    BatchTest {
+        /// Test the remote ByeByeDPI catalog instead of built-ins
+        #[arg(long)]
+        remote: bool,
+        /// Custom HTTPS URL of a remote strategy catalog (implies --remote)
+        #[arg(long)]
+        url: Option<String>,
+        /// Maximum number of strategies to test (0 = all, up to 120)
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Per-strategy probe timeout in milliseconds
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        /// Probe in parallel (1..=8)
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// Use mobile DPI profile
+        #[arg(long)]
+        mobile: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read-only WinDivert self-test (optional LGPL driver staged by scripts/fetch-windivert.ps1)
+    WindivertSelftest {
+        /// Directory containing WinDivert.dll and WinDivert64.sys
+        #[arg(long, default_value = "tools/windivert/runtime")]
+        dir: PathBuf,
+        /// Sniff duration in milliseconds
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -260,6 +341,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if milayo_core::guard::run_watchdog_from_args() {
+        return Ok(());
+    }
     milayo_core::init_crypto();
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -274,6 +358,7 @@ async fn main() -> Result<()> {
             let RunArgs {
                 bind,
                 socks_port,
+                socks_auth,
                 dns,
                 tg,
                 tg_secret,
@@ -283,6 +368,7 @@ async fn main() -> Result<()> {
                 masque,
                 masque_config,
                 masque_http2,
+                masque_auto_fallback,
                 masque_sni,
                 masque_auto_register,
                 tun,
@@ -293,6 +379,7 @@ async fn main() -> Result<()> {
                 bypass_domains,
                 system_proxy,
                 api,
+                api_token,
                 preset,
                 dsl,
                 no_autopilot,
@@ -300,7 +387,19 @@ async fn main() -> Result<()> {
                 network_key,
                 isp_asn,
                 store,
+                dns_provider,
+                custom_doh_url,
+                ai_dot_sni,
+                dns_fallback_ip,
+                allow_ipv6,
             } = *args;
+            let socks_auth = parse_proxy_auth(socks_auth.as_deref())?;
+            let tun_masque = tun && tun_mode.trim().eq_ignore_ascii_case("masque");
+            let tun_mode_effective = if tun_masque {
+                "dpi".to_owned()
+            } else {
+                tun_mode.clone()
+            };
             let dns_bind_addr = parse_opt_addr(&dns).context("invalid --dns address")?;
             let api_bind_addr = parse_opt_addr(&api).context("invalid --api address")?;
             let tg_proxy = parse_opt_addr(&tg)
@@ -312,21 +411,29 @@ async fn main() -> Result<()> {
                     default_domains: !no_tg_default_domains,
                     extra_args: tg_extra,
                 });
-            let masque_cfg = parse_opt_addr(&masque)
-                .context("invalid --masque address")?
-                .map(|bind_addr| MasqueServerConfig {
-                    bind_addr,
-                    config_path: masque_config,
-                    auto_register: masque_auto_register,
-                    use_http2: masque_http2,
-                    sni_address: masque_sni,
-                    ..MasqueServerConfig::default()
-                });
+            let mut masque_bind = parse_opt_addr(&masque).context("invalid --masque address")?;
+            if tun_masque && masque_bind.is_none() {
+                masque_bind = Some(
+                    "127.0.0.1:10809"
+                        .parse()
+                        .expect("valid default masque bind"),
+                );
+            }
+            let masque_cfg = masque_bind.map(|bind_addr| MasqueServerConfig {
+                bind_addr,
+                config_path: masque_config,
+                auto_register: masque_auto_register || tun_masque,
+                use_http2: masque_http2,
+                auto_fallback: masque_auto_fallback || tun_masque,
+                sni_address: masque_sni,
+                ..MasqueServerConfig::default()
+            });
 
+            let bypass_domains_clone = bypass_domains.clone();
             #[cfg(windows)]
             let tun_cfg = if tun {
                 Some(TunWinConfig {
-                    mode: TunMode::parse(&tun_mode)?,
+                    mode: TunMode::parse(&tun_mode_effective)?,
                     wintun_dll,
                     awg_conf,
                     custom_warp_split_domains: warp_split_domains,
@@ -338,15 +445,26 @@ async fn main() -> Result<()> {
             };
             #[cfg(not(windows))]
             if tun {
-                let _ = (tun_mode, awg_conf, wintun_dll, warp_split_domains, bypass_domains);
-                anyhow::bail!("--tun is currently implemented for Windows (Wintun); macOS/Linux utun support is planned");
+                let _ = (
+                    tun_mode_effective,
+                    awg_conf,
+                    wintun_dll,
+                    warp_split_domains,
+                    bypass_domains,
+                );
+                anyhow::bail!(
+                    "--tun is currently implemented for Windows (Wintun); macOS/Linux utun support is planned"
+                );
             }
 
+            let api_has_token = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
             let cfg = MilaConfig {
                 socks_bind_host: bind,
                 socks_port,
+                socks_auth,
                 dns_bind_addr,
                 api_bind_addr,
+                api_token,
                 tg_proxy,
                 masque: masque_cfg,
                 #[cfg(windows)]
@@ -360,6 +478,12 @@ async fn main() -> Result<()> {
                 network_key,
                 isp_asn,
                 store_path: store,
+                dns_provider,
+                custom_doh_url,
+                ai_dot_sni,
+                dns_fallback_ip,
+                suppress_aaaa: !allow_ipv6,
+                bypass_domains: bypass_domains_clone,
                 ..MilaConfig::default()
             };
 
@@ -389,7 +513,11 @@ async fn main() -> Result<()> {
                 println!("  Win Proxy  : {sp} (restores automatically on exit)");
             }
             if let Some(a) = endpoints.api_addr {
-                println!("  Control API: http://{a}/status");
+                if api_has_token {
+                    println!("  Control API: http://{a}/status (Bearer token required)");
+                } else {
+                    println!("  Control API: http://{a}/status");
+                }
             }
             if let Some(ws) = find_warpscout_binary(None) {
                 println!("  WarpScout  : {}", ws.display());
@@ -505,6 +633,7 @@ async fn main() -> Result<()> {
             config,
             auto_register,
             http2,
+            auto_fallback,
             sni,
             endpoint,
         } => {
@@ -513,12 +642,16 @@ async fn main() -> Result<()> {
                 config_path: config,
                 auto_register,
                 use_http2: http2,
+                auto_fallback,
                 sni_address: sni,
                 endpoint_override: endpoint,
                 ..MasqueServerConfig::default()
             })
             .await?;
-            println!("WARP MASQUE SOCKS5 listening on socks5://{}", srv.bind_addr());
+            println!(
+                "WARP MASQUE SOCKS5 listening on socks5://{}",
+                srv.bind_addr()
+            );
             println!("Press Ctrl+C to stop.");
             tokio::signal::ctrl_c().await?;
             srv.stop().await;
@@ -573,11 +706,19 @@ async fn main() -> Result<()> {
                 );
                 println!(
                     "  MASQUE config   : {}",
-                    if report.masque_config_exists { "present" } else { "not registered yet (auto-registers on demand)" }
+                    if report.masque_config_exists {
+                        "present"
+                    } else {
+                        "not registered yet (auto-registers on demand)"
+                    }
                 );
                 println!(
                     "  Autopilot cache : {}",
-                    if report.autopilot_store_exists { "present" } else { "empty (populates on first run)" }
+                    if report.autopilot_store_exists {
+                        "present"
+                    } else {
+                        "empty (populates on first run)"
+                    }
                 );
                 if !report.dns_probes.is_empty() {
                     println!("\nSmart-DNS live probes (out-of-the-box, zero registration):");
@@ -589,7 +730,11 @@ async fn main() -> Result<()> {
                             p.domain,
                             p.category,
                             p.elapsed_ms,
-                            if ips.is_empty() { "-".to_owned() } else { ips.join(", ") }
+                            if ips.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                ips.join(", ")
+                            }
                         );
                     }
                 }
@@ -601,6 +746,7 @@ async fn main() -> Result<()> {
             dsl,
             sni,
             mobile,
+            warp_identity,
             json,
         } => {
             let report = run_network_probe(NetworkProbeOptions {
@@ -608,6 +754,7 @@ async fn main() -> Result<()> {
                 dpi_strategy: dsl,
                 awg_conf,
                 masque_sni: sni,
+                warp_identity_path: warp_identity,
             })
             .await;
             if json {
@@ -615,7 +762,10 @@ async fn main() -> Result<()> {
             } else {
                 let fmt_ch = |name: &str, ch: &milayo_core::network_probe::ProbeChannelStatus| {
                     let badge = if ch.ok { "OK  " } else { "FAIL" };
-                    println!("  [{badge}] {:<14} {:>4} ms  ({})", name, ch.rtt_ms, ch.detail);
+                    println!(
+                        "  [{badge}] {:<14} {:>4} ms  ({})",
+                        name, ch.rtt_ms, ch.detail
+                    );
                 };
                 println!("Mila YO Channel Probe ({} ms):", report.elapsed_ms);
                 fmt_ch("DPI YouTube", &report.dpi);
@@ -627,6 +777,140 @@ async fn main() -> Result<()> {
                     report.recommend_masque_http2
                 );
                 println!("Reason: {}", report.reason_ru);
+            }
+        }
+
+        Commands::Strategies { remote, url, json } => {
+            let use_remote = remote || url.is_some();
+            let entries: Vec<milayo_core::strategy_catalog::StrategyTemplate> = if use_remote {
+                let catalog = milayo_core::strategy_catalog::fetch_remote_catalog(url)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("remote strategy catalog failed: {e}"))?;
+                eprintln!(
+                    "Loaded {} strategies from {}",
+                    catalog.entries.len(),
+                    catalog.source_url
+                );
+                catalog.entries
+            } else {
+                milayo_core::strategy_catalog::builtin_templates()
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                for (i, t) in entries.iter().enumerate() {
+                    let warn = if t.windows_warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [Windows: {} нюанс(ов)]", t.windows_warnings.len())
+                    };
+                    println!("{:2}. {} ({}){warn}", i + 1, t.name, t.id);
+                    println!("    {}", t.description);
+                    println!("    {}", t.dsl);
+                }
+            }
+        }
+
+        Commands::BatchTest {
+            remote,
+            url,
+            limit,
+            timeout_ms,
+            concurrency,
+            mobile,
+            json,
+        } => {
+            let use_remote = remote || url.is_some();
+            let mut entries: Vec<String> = if use_remote {
+                let catalog = milayo_core::strategy_catalog::fetch_remote_catalog(url.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("remote strategy catalog failed: {e}"))?;
+                eprintln!(
+                    "Loaded {} strategies from {}",
+                    catalog.entries.len(),
+                    catalog.source_url
+                );
+                catalog.entries.into_iter().map(|t| t.dsl).collect()
+            } else {
+                milayo_core::strategy_catalog::builtin_templates()
+                    .into_iter()
+                    .map(|t| t.dsl)
+                    .collect()
+            };
+            if limit > 0 && entries.len() > limit {
+                entries.truncate(limit);
+            }
+            let report = milayo_core::strategy_batch::run_batch_test(
+                milayo_core::strategy_batch::BatchTestOptions {
+                    strategies: entries,
+                    mobile,
+                    timeout_ms,
+                    concurrency,
+                },
+            )
+            .await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Batch tested {} strategies: {} OK in {} ms",
+                    report.tested, report.ok_count, report.elapsed_ms
+                );
+                for (rank, r) in report.results.iter().take(10).enumerate() {
+                    let badge = if r.ok { "OK  " } else { "FAIL" };
+                    let warn = if r.windows_warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [Windows caveats: {}]", r.windows_warnings.len())
+                    };
+                    println!(
+                        "{:2}. [{badge}] score={:.1} hs={}ms {}/{} rtt={}ms{warn}  {}",
+                        rank + 1,
+                        r.score,
+                        r.handshake_ms,
+                        r.domains_passed,
+                        r.domains_total,
+                        r.rtt_ms,
+                        r.dsl
+                    );
+                }
+                match &report.best_dsl {
+                    Some(dsl) => println!("\nBest strategy:\n  {dsl}"),
+                    None => println!("\nNo strategy passed the canary probe."),
+                }
+            }
+        }
+
+        Commands::WindivertSelftest {
+            dir,
+            timeout_ms,
+            json,
+        } => {
+            #[cfg(windows)]
+            {
+                let report = tokio::task::spawn_blocking(move || {
+                    milayo_core::windivert::run_selftest(&dir, timeout_ms)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("selftest task panicked: {e}"))?
+                .map_err(|e| anyhow::anyhow!(e))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "WinDivert self-test OK: captured {} packets ({} bytes) in {} ms via {} ({})",
+                        report.packets,
+                        report.bytes,
+                        report.elapsed_ms,
+                        report.dll_path,
+                        report.filter
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (dir, timeout_ms, json);
+                anyhow::bail!("WinDivert is Windows-only");
             }
         }
 
@@ -661,4 +945,20 @@ fn parse_opt_addr(raw: &str) -> Result<Option<SocketAddr>> {
         return Ok(None);
     }
     Ok(Some(trimmed.parse::<SocketAddr>()?))
+}
+
+fn parse_proxy_auth(raw: Option<&str>) -> Result<Option<milayo_core::config::ProxyAuth>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some((username, password)) = raw.split_once(':') else {
+        anyhow::bail!("--socks-auth must be in `user:password` format");
+    };
+    if username.trim().is_empty() || password.is_empty() {
+        anyhow::bail!("--socks-auth requires a non-empty username and password");
+    }
+    Ok(Some(milayo_core::config::ProxyAuth {
+        username: username.trim().to_owned(),
+        password: password.to_owned(),
+    }))
 }

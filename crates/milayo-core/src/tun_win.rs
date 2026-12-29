@@ -1,9 +1,10 @@
 #![cfg(windows)]
 
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -18,7 +19,8 @@ use vela_awg::AwgTunnelConfig;
 use vela_tun::{TunRouterConfig, TunSharedContext, TunWarpMode, run_tun_packet_router};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetBestInterface, GetIfEntry2, GetIpForwardTable, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
-    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
+    IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2,
+    MIB_IF_ROW2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
@@ -29,17 +31,88 @@ use crate::awg_conf::{
     build_warp_config_from_identity, parse_awg_conf_file, resolve_awg_endpoints,
 };
 use crate::doctor::find_wintun_dll;
+use crate::guard;
 
 /// Local IPv4 assigned to the Windows Wintun adapter (matches `vela-tun` smoltcp `10.10.10.2/30`).
 pub const WINTUN_CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(10, 10, 10, 1);
 /// Virtual gateway IP inside `vela-tun` (`smoltcp` AnyIP interface).
 pub const WINTUN_GATEWAY_IPV4: Ipv4Addr = Ipv4Addr::new(10, 10, 10, 2);
 pub const WINTUN_NETMASK_IPV4: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
+/// Local IPv6 ULA assigned to the Wintun adapter (matches `vela-tun` `tun_client_v6`).
+pub const WINTUN_CLIENT_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x7665, 0x6c61, 0, 0, 0, 0, 1);
+/// Virtual IPv6 gateway inside `vela-tun` (`smoltcp` AnyIP interface).
+pub const WINTUN_GATEWAY_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x7665, 0x6c61, 0, 0, 0, 0, 2);
+pub const WINTUN_PREFIX_LEN_IPV6: u8 = 126;
 /// Adapter name without spaces so Windows `netsh` never hits quoting edge cases.
 pub const DEFAULT_ADAPTER_NAME: &str = "MilaYO";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const V4_ROUTE_PREFIXES: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
+const V6_ROUTE_PREFIXES: &[&str] = &["::/1", "8000::/1"];
+
+/// Route list tracked in the guard file and removed on stop / crash recovery.
+pub fn installed_route_specs() -> Vec<guard::RouteSpec> {
+    let mut routes = Vec::new();
+    for prefix in V4_ROUTE_PREFIXES {
+        routes.push(guard::RouteSpec {
+            family: "ipv4".to_owned(),
+            prefix: (*prefix).to_owned(),
+            if_index: None,
+        });
+    }
+    routes.push(guard::RouteSpec {
+        family: "ipv4".to_owned(),
+        prefix: format!("{}/32", vela_dns::VIRTUAL_TUN_DNS_V4),
+        if_index: None,
+    });
+    for prefix in V6_ROUTE_PREFIXES {
+        routes.push(guard::RouteSpec {
+            family: "ipv6".to_owned(),
+            prefix: (*prefix).to_owned(),
+            if_index: None,
+        });
+    }
+    routes.push(guard::RouteSpec {
+        family: "ipv6".to_owned(),
+        prefix: format!("{}/128", vela_dns::VIRTUAL_TUN_DNS_V6),
+        if_index: None,
+    });
+    routes
+}
+
+/// Verifies the embedded Authenticode signature of a PE file (trusted chain, not revoked).
+pub fn verify_authenticode(path: &Path) -> bool {
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WinVerifyTrust,
+    };
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_info: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
+    file_info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+    file_info.pcwszFilePath = wide_path.as_ptr();
+    let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.Anonymous.pFile = &mut file_info;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status =
+        unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
+    }
+    status == 0
+}
 
 static PHYSICAL_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 
@@ -143,6 +216,9 @@ fn is_virtual_or_vpn_interface(meta: &InterfaceMeta) -> bool {
         meta.alias.to_ascii_lowercase(),
         meta.description.to_ascii_lowercase()
     );
+    // Keep this list specific to known virtual/VPN adapters. Generic substrings like
+    // "miniport"/"vpn"/"bluetooth" wrongly matched real uplinks (PPPoE "WAN Miniport (PPPOE)",
+    // USB/Bluetooth tethering), which broke IP_UNICAST_IF binding on those networks.
     const VIRTUAL_MARKERS: &[&str] = &[
         "wintun",
         "wireguard",
@@ -167,14 +243,30 @@ fn is_virtual_or_vpn_interface(meta: &InterfaceMeta) -> bool {
         "hamachi",
         "loopback",
         "teredo",
-        "bluetooth",
-        "miniport",
-        "vpn",
+        "isatap",
+        "wan miniport (ip)",
+        "wan miniport (ipv6)",
+        "wan miniport (l2tp)",
+        "wan miniport (pptp)",
+        "wan miniport (sstp)",
+        "wan miniport (ikev2)",
+        "kernel debugger",
     ];
     VIRTUAL_MARKERS.iter().any(|m| combined.contains(m))
 }
 
-fn read_ipv4_forward_rows() -> Vec<MIB_IPFORWARDROW> {
+fn interface_rank(if_type: u32) -> u8 {
+    match if_type {
+        IF_TYPE_ETHERNET_CSMACD
+        | IF_TYPE_IEEE80211
+        | IF_TYPE_PPP
+        | IF_TYPE_WWANPP
+        | IF_TYPE_WWANPP2 => 0,
+        _ => 1,
+    }
+}
+
+pub(crate) fn read_ipv4_forward_rows() -> Vec<MIB_IPFORWARDROW> {
     let mut size: u32 = 0;
     let rc = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut size, 0) };
     if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
@@ -222,7 +314,7 @@ pub fn detect_conflicting_tun_adapters() -> Vec<String> {
             continue;
         }
         let alias_lower = meta.alias.to_ascii_lowercase();
-        if alias_lower == "milayo" || alias_lower == "mila yo" {
+        if alias_lower.starts_with("milayo") || alias_lower.starts_with("mila yo") {
             continue;
         }
         if is_virtual_or_vpn_interface(&meta) {
@@ -242,6 +334,28 @@ pub fn detect_conflicting_tun_adapters() -> Vec<String> {
 /// Scans IPv4 default routes (`0.0.0.0/0`) via `GetIpForwardTable` + `GetIfEntry2` so virtual VPN
 /// adapters (Mihomo/Clash, Tailscale, Amnezia, Hyper-V) are never selected as the physical uplink.
 pub fn detect_physical_if_index() -> Result<u32> {
+    // 1. Ask the routing table which interface actually reaches the internet. Accept it when it
+    //    is a real physical/PPPoE/WWAN/tethering uplink (not another VPN/TUN adapter).
+    let dest_ip = u32::from_ne_bytes(Ipv4Addr::new(1, 1, 1, 1).octets());
+    let mut best_if_index: u32 = 0;
+    let best_status = unsafe { GetBestInterface(dest_ip, &mut best_if_index) };
+    if best_status == 0
+        && best_if_index != 0
+        && let Some(meta) = query_interface_meta(best_if_index)
+        && meta.oper_up
+        && !is_virtual_or_vpn_interface(&meta)
+    {
+        info!(
+            if_index = best_if_index,
+            alias = %meta.alias,
+            if_type = meta.if_type,
+            "Detected physical uplink interface via GetBestInterface"
+        );
+        return Ok(best_if_index);
+    }
+
+    // 2. Best route is virtual (e.g. Clash/Mihomo TUN active): pick the best default-route
+    //    interface that looks like a real uplink.
     let rows = read_ipv4_forward_rows();
     let mut best_physical: Option<(u8, u32, u32, String)> = None; // (rank, metric, if_index, alias)
 
@@ -255,10 +369,7 @@ pub fn detect_physical_if_index() -> Result<u32> {
         if !meta.oper_up || is_virtual_or_vpn_interface(&meta) {
             continue;
         }
-        let rank = match meta.if_type {
-            IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211 => 0u8,
-            _ => 1u8,
-        };
+        let rank = interface_rank(meta.if_type);
         let metric = row.dwForwardMetric1;
         let replace = match best_physical.as_ref() {
             None => true,
@@ -270,20 +381,16 @@ pub fn detect_physical_if_index() -> Result<u32> {
     }
 
     if let Some((_, metric, if_index, alias)) = best_physical {
-        info!(if_index, %alias, metric, "Detected physical uplink interface");
+        info!(if_index, %alias, metric, "Detected physical uplink interface from default routes");
         return Ok(if_index);
     }
 
-    // Fallback to GetBestInterface(1.1.1.1) if the routing table had no standard 0.0.0.0/0 entry.
-    let dest_ip = u32::from_ne_bytes(Ipv4Addr::new(1, 1, 1, 1).octets());
-    let mut if_index: u32 = 0;
-    let status = unsafe { GetBestInterface(dest_ip, &mut if_index) };
-    if status != 0 || if_index == 0 {
-        return Err(anyhow!(
-            "GetBestInterface(1.1.1.1) failed with Win32 error {status} (no active uplink?)"
-        ));
+    if best_status == 0 && best_if_index != 0 {
+        return Ok(best_if_index);
     }
-    Ok(if_index)
+    Err(anyhow!(
+        "GetBestInterface(1.1.1.1) failed with Win32 error {best_status} (no active uplink?)"
+    ))
 }
 
 /// Winsock physical-interface socket protector (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`).
@@ -348,11 +455,29 @@ fn run_hidden_command(program: &str, args: &[&str]) -> Result<std::process::Outp
         .with_context(|| format!("failed to spawn {program} {}", args.join(" ")))
 }
 
-fn run_netsh(args: &[&str]) -> Result<()> {
+fn looks_like_netsh_error(stdout: &str) -> bool {
+    let lower = stdout.to_lowercase();
+    [
+        "не является правильным",
+        "недопустимый синтаксис",
+        "параметр задан неверно",
+        "синтаксическая ошибка",
+        "использование:",
+        "is not a valid argument",
+        "invalid syntax",
+        "the syntax of the command",
+        "incorrect parameter",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn run_netsh(args: &[&str]) -> Result<()> {
     let out = run_hidden_command("netsh", args)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // netsh can exit with code 0 even when it prints a syntax error, so check stdout too.
+    if !out.status.success() || looks_like_netsh_error(&stdout) {
         bail!(
             "netsh {} failed (exit={:?}): {} {}",
             args.join(" "),
@@ -370,9 +495,11 @@ fn flush_dns_cache() {
     }
 }
 
-fn configure_wintun_interface(adapter_index: u32, mtu: usize) -> Result<()> {
+fn configure_wintun_interface(adapter_index: u32, adapter_name: &str, mtu: usize) -> Result<()> {
     let name_arg = format!("name={adapter_index}");
     let iface_arg = format!("interface={adapter_index}");
+    let name_fallback = format!("name={adapter_name}");
+    let iface_fallback = format!("interface={adapter_name}");
     let addr_arg = format!("address={WINTUN_CLIENT_IPV4}");
     let mask_arg = format!("mask={WINTUN_NETMASK_IPV4}");
     let mtu_arg = format!("mtu={mtu}");
@@ -430,57 +557,165 @@ fn configure_wintun_interface(adapter_index: u32, mtu: usize) -> Result<()> {
     ])
     .context("failed to assign virtual Smart-DNS on Wintun adapter")?;
 
+    // 4. IPv6 sinkhole: assign the ULA expected by `vela-tun`, matching MTU/metric and the virtual
+    //    IPv6 Smart-DNS. Failures are non-fatal on IPv4-only systems but logged.
+    let v6_addr_arg = format!("address={}/{}", WINTUN_CLIENT_IPV6, WINTUN_PREFIX_LEN_IPV6);
+    let v6_dns_arg = format!("address={}", vela_dns::VIRTUAL_TUN_DNS_V6);
+    // IPv6 addresses are assigned with `add address` (netsh `set address` only edits existing
+    // addresses/lifetimes and silently prints a syntax error while returning exit code 0).
+    let _ = run_netsh(&[
+        "interface",
+        "ipv6",
+        "delete",
+        "address",
+        &iface_arg,
+        &v6_addr_arg,
+        "store=active",
+    ]);
+    let v6_addr_res = run_netsh(&[
+        "interface",
+        "ipv6",
+        "add",
+        "address",
+        &iface_arg,
+        &v6_addr_arg,
+        "store=active",
+    ])
+    .or_else(|_| {
+        run_netsh(&[
+            "interface",
+            "ipv6",
+            "add",
+            "address",
+            &iface_fallback,
+            &v6_addr_arg,
+            "store=active",
+        ])
+    });
+    if let Err(err) = v6_addr_res {
+        warn!(%err, "netsh IPv6 address assignment on Wintun failed; continuing IPv4-only TUN");
+        return Ok(());
+    }
+    if let Err(err) = run_netsh(&[
+        "interface",
+        "ipv6",
+        "set",
+        "interface",
+        &iface_arg,
+        &mtu_arg,
+        "metric=1",
+        "store=active",
+    ])
+    .or_else(|_| {
+        run_netsh(&[
+            "interface",
+            "ipv6",
+            "set",
+            "interface",
+            &iface_fallback,
+            &mtu_arg,
+            "metric=1",
+            "store=active",
+        ])
+    }) {
+        warn!(%err, "netsh IPv6 mtu/metric on Wintun failed");
+    }
+    if let Err(err) = run_netsh(&[
+        "interface",
+        "ipv6",
+        "set",
+        "dnsservers",
+        &name_arg,
+        "source=static",
+        &v6_dns_arg,
+        "register=none",
+        "validate=no",
+    ])
+    .or_else(|_| {
+        run_netsh(&[
+            "interface",
+            "ipv6",
+            "set",
+            "dnsservers",
+            &name_fallback,
+            "source=static",
+            &v6_dns_arg,
+            "register=none",
+            "validate=no",
+        ])
+    }) {
+        warn!(%err, "netsh IPv6 DNS assignment on Wintun failed");
+    }
+
     Ok(())
+}
+
+fn add_route(family: &str, prefix: &str, iface: &str, gw: &str) -> Result<()> {
+    let prefix_arg = format!("prefix={prefix}");
+    let iface_arg = format!("interface={iface}");
+    let gw_arg = format!("nexthop={gw}");
+    let _ = run_netsh(&[
+        "interface",
+        family,
+        "delete",
+        "route",
+        &prefix_arg,
+        &iface_arg,
+        "store=active",
+    ]);
+    run_netsh(&[
+        "interface",
+        family,
+        "add",
+        "route",
+        &prefix_arg,
+        &iface_arg,
+        &gw_arg,
+        "metric=1",
+        "store=active",
+    ])
+    .with_context(|| format!("failed to add {family} route {prefix}"))
 }
 
 fn install_split_default_routes(adapter_index: u32) -> Result<()> {
     let iface = adapter_index.to_string();
-    let gw = WINTUN_GATEWAY_IPV4.to_string();
-    let dns_route = format!("{}/32", vela_dns::VIRTUAL_TUN_DNS_V4);
+    let gw_v4 = WINTUN_GATEWAY_IPV4.to_string();
+    let gw_v6 = WINTUN_GATEWAY_IPV6.to_string();
+    let dns_route_v4 = format!("{}/32", vela_dns::VIRTUAL_TUN_DNS_V4);
+    let dns_route_v6 = format!("{}/128", vela_dns::VIRTUAL_TUN_DNS_V6);
 
-    // `store=active` keeps routes strictly in memory: if the process crashes or is killed,
-    // tearing down the Wintun adapter automatically removes all routes and restores normal internet.
-    for (prefix, metric) in [
-        ("0.0.0.0/1", "1"),
-        ("128.0.0.0/1", "1"),
-        (dns_route.as_str(), "1"),
-    ] {
-        let prefix_arg = format!("prefix={prefix}");
-        let iface_arg = format!("interface={iface}");
-        let gw_arg = format!("nexthop={gw}");
-        let metric_arg = format!("metric={metric}");
-        let _ = run_netsh(&[
-            "interface",
-            "ipv4",
-            "delete",
-            "route",
-            &prefix_arg,
-            &iface_arg,
-            "store=active",
-        ]);
-        run_netsh(&[
-            "interface",
-            "ipv4",
-            "add",
-            "route",
-            &prefix_arg,
-            &iface_arg,
-            &gw_arg,
-            &metric_arg,
-            "store=active",
-        ])?;
+    // `store=active` routes live only in the active store; the guard watchdog removes them if the
+    // process dies abnormally.
+    for prefix in V4_ROUTE_PREFIXES
+        .iter()
+        .copied()
+        .chain([dns_route_v4.as_str()])
+    {
+        if let Err(err) = add_route("ipv4", prefix, &iface, &gw_v4) {
+            remove_split_default_routes(adapter_index);
+            return Err(err);
+        }
+    }
+    for prefix in V6_ROUTE_PREFIXES
+        .iter()
+        .copied()
+        .chain([dns_route_v6.as_str()])
+    {
+        if let Err(err) = add_route("ipv6", prefix, &iface, &gw_v6) {
+            // IPv6 may be unavailable on some IPv4-only systems; do not abort the whole TUN.
+            warn!(%err, "IPv6 split-default route failed; IPv6 sinkhole is partial");
+        }
     }
     Ok(())
 }
 
 fn remove_split_default_routes(adapter_index: u32) {
     let iface_arg = format!("interface={adapter_index}");
-    let dns_route = format!("{}/32", vela_dns::VIRTUAL_TUN_DNS_V4);
-    for prefix in ["0.0.0.0/1", "128.0.0.0/1", dns_route.as_str()] {
-        let prefix_arg = format!("prefix={prefix}");
+    for route in installed_route_specs() {
+        let prefix_arg = format!("prefix={}", route.prefix);
         let _ = run_netsh(&[
             "interface",
-            "ipv4",
+            &route.family,
             "delete",
             "route",
             &prefix_arg,
@@ -501,7 +736,9 @@ async fn resolve_awg_for_tun(cfg: &TunWinConfig) -> Result<Option<AwgTunnelConfi
         return Ok(Some(parsed.config));
     }
 
-    info!("No --awg-conf provided for TUN mode; auto-enrolling anonymous Cloudflare WARP identity...");
+    info!(
+        "No --awg-conf provided for TUN mode; auto-enrolling anonymous Cloudflare WARP identity..."
+    );
     let id = vela_awg::enroll_warp_account("Windows Desktop")
         .await
         .map_err(|e| anyhow!("WARP AWG auto-enroll failed: {e}"))?;
@@ -526,20 +763,32 @@ pub struct WinTunRuntime {
     router_task: Option<JoinHandle<()>>,
     rx_thread: Option<std::thread::JoinHandle<()>>,
     tx_thread: Option<std::thread::JoinHandle<()>>,
+    nrpt_rule: Option<String>,
+    guard_path: PathBuf,
     _adapter: Arc<wintun_bindings::Adapter>,
 }
 
 impl WinTunRuntime {
-    pub async fn start(cfg: &TunWinConfig, router_cfg: TunRouterConfig) -> Result<Self> {
+    pub async fn start(
+        cfg: &TunWinConfig,
+        router_cfg: TunRouterConfig,
+        guard_path: &Path,
+    ) -> Result<Self> {
         let dll_path = match cfg.wintun_dll.as_deref() {
             Some(p) if p.is_file() => p.to_path_buf(),
             Some(p) => bail!("specified --wintun-dll does not exist: {}", p.display()),
             None => find_wintun_dll().ok_or_else(|| {
                 anyhow!(
-                    "wintun.dll not found. Place signed wintun.dll beside MilaYO.exe or pass --wintun-dll <path>"
+                    "wintun.dll not found or signature is invalid. Place a signed wintun.dll (WireGuard/Tailscale/AmneziaVPN) beside MilaYO.exe or pass --wintun-dll <path>"
                 )
             })?,
         };
+        if !verify_authenticode(&dll_path) {
+            bail!(
+                "refusing to load {}: Authenticode signature is invalid or untrusted",
+                dll_path.display()
+            );
+        }
 
         let conflicts = detect_conflicting_tun_adapters();
         if !conflicts.is_empty() {
@@ -579,8 +828,13 @@ impl WinTunRuntime {
             }
         };
 
-        let adapter = match wintun_bindings::Adapter::open(&dll, &cfg.adapter_name)
-            .or_else(|_| wintun_bindings::Adapter::create(&dll, &cfg.adapter_name, "MilaYO", None))
+        let adapter = match wintun_bindings::Adapter::create(
+            &dll,
+            &cfg.adapter_name,
+            "MilaYO",
+            None,
+        )
+        .or_else(|_| wintun_bindings::Adapter::open(&dll, &cfg.adapter_name))
         {
             Ok(a) => a,
             Err(e) => {
@@ -611,7 +865,7 @@ impl WinTunRuntime {
         };
 
         // 5. Configure adapter IPv4, MTU, low metric=1, and virtual Smart-DNS by numeric index.
-        if let Err(err) = configure_wintun_interface(adapter_index, cfg.mtu) {
+        if let Err(err) = configure_wintun_interface(adapter_index, &cfg.adapter_name, cfg.mtu) {
             let _ = session.shutdown();
             clear_socket_protectors();
             return Err(err);
@@ -684,7 +938,8 @@ impl WinTunRuntime {
             run_tun_packet_router(tun_in_rx, tun_out_tx, ctx_for_router, shutdown_rx).await;
         });
 
-        // 7. Install crash-safe `store=active` split-default routes and flush stale OS DNS cache.
+        // 7. Install split-default routes (IPv4 + IPv6 sinkhole), record guard state BEFORE NRPT,
+        //    install the catch-all NRPT DNS rule, and flush stale OS DNS cache.
         if let Err(err) = install_split_default_routes(adapter_index) {
             stop_flag.store(true, Ordering::SeqCst);
             let _ = shutdown_tx.send(true);
@@ -699,6 +954,28 @@ impl WinTunRuntime {
             clear_socket_protectors();
             return Err(err);
         }
+        let routes = installed_route_specs();
+        guard::update_state(guard_path, |state| {
+            state.adapter_index = Some(adapter_index);
+            state.routes = routes.clone();
+            state.nrpt_rule = None;
+        });
+        let nrpt_rule = match guard::add_nrpt_rule(&[
+            vela_dns::VIRTUAL_TUN_DNS_V4.to_string(),
+            vela_dns::VIRTUAL_TUN_DNS_V6.to_string(),
+        ]) {
+            Ok(rule) => {
+                guard::update_state(guard_path, |state| {
+                    state.nrpt_rule = Some(rule.clone());
+                });
+                info!(rule = %rule, "Installed catch-all NRPT DNS rule for Smart-DNS");
+                Some(rule)
+            }
+            Err(err) => {
+                warn!(%err, "could not install NRPT DNS rule; relying on Wintun DNS and routes");
+                None
+            }
+        };
         flush_dns_cache();
 
         info!(
@@ -706,7 +983,9 @@ impl WinTunRuntime {
             adapter_index,
             physical_if_index,
             ip = %WINTUN_CLIENT_IPV4,
+            ipv6 = %WINTUN_CLIENT_IPV6,
             dns = %vela_dns::VIRTUAL_TUN_DNS_V4,
+            dns_v6 = %vela_dns::VIRTUAL_TUN_DNS_V6,
             mode = cfg.mode.as_str(),
             "Windows L3 Wintun hybrid router active"
         );
@@ -723,6 +1002,8 @@ impl WinTunRuntime {
             router_task: Some(router_task),
             rx_thread: Some(rx_thread),
             tx_thread: Some(tx_thread),
+            nrpt_rule,
+            guard_path: guard_path.to_path_buf(),
             _adapter: adapter,
         })
     }
@@ -760,7 +1041,15 @@ impl WinTunRuntime {
     pub async fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
+        if let Some(rule) = self.nrpt_rule.take() {
+            guard::remove_nrpt_rule(&rule);
+        }
         remove_split_default_routes(self.adapter_index);
+        guard::update_state(&self.guard_path, |state| {
+            state.adapter_index = None;
+            state.routes.clear();
+            state.nrpt_rule = None;
+        });
         if let Err(err) = self.session.shutdown() {
             warn!(%err, "Wintun session shutdown returned warning");
         }
@@ -790,7 +1079,10 @@ mod tests {
 
     #[test]
     fn parses_tun_modes_and_maps_to_vela_warp_mode() {
-        assert_eq!(TunMode::parse("dpi").unwrap().to_vela_warp_mode(), TunWarpMode::Disabled);
+        assert_eq!(
+            TunMode::parse("dpi").unwrap().to_vela_warp_mode(),
+            TunWarpMode::Disabled
+        );
         assert_eq!(
             TunMode::parse("hybrid").unwrap().to_vela_warp_mode(),
             TunWarpMode::SelectiveSplit
@@ -800,6 +1092,52 @@ mod tests {
             TunWarpMode::FullTunnel
         );
         assert!(TunMode::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn authenticode_verification_accepts_signed_system_binary_and_rejects_fake_dll() {
+        let signed = Path::new(r"C:\Windows\System32\kernel32.dll");
+        if signed.is_file() {
+            assert!(
+                verify_authenticode(signed),
+                "WinVerifyTrust should accept the signed system kernel32.dll"
+            );
+        }
+        let fake =
+            std::env::temp_dir().join(format!("milayo-fake-wintun-{}.dll", std::process::id()));
+        std::fs::write(&fake, b"MZ this is not a valid signed PE file").unwrap();
+        assert!(!verify_authenticode(&fake), "fake DLL must be rejected");
+        let _ = std::fs::remove_file(&fake);
+    }
+
+    #[test]
+    fn installed_route_specs_cover_ipv4_and_ipv6_sinkholes() {
+        let specs = installed_route_specs();
+        assert!(
+            specs
+                .iter()
+                .any(|r| r.family == "ipv4" && r.prefix == "0.0.0.0/1")
+        );
+        assert!(
+            specs
+                .iter()
+                .any(|r| r.family == "ipv4" && r.prefix == "128.0.0.0/1")
+        );
+        assert!(
+            specs
+                .iter()
+                .any(|r| r.family == "ipv6" && r.prefix == "::/1")
+        );
+        assert!(
+            specs
+                .iter()
+                .any(|r| r.family == "ipv6" && r.prefix == "8000::/1")
+        );
+        assert!(
+            specs
+                .iter()
+                .any(|r| r.family == "ipv6" && r.prefix.ends_with("/128"))
+        );
     }
 
     #[test]

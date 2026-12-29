@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppRuntimeState,
   AwgProbeResult,
+  BatchTestReport,
   DesktopSettings,
   DoctorReport,
   LogEntry,
   NavTab,
   NetworkProbeReport,
   PresetItem,
+  RemoteCatalog,
   RoutingMode,
+  SavedStrategy,
+  StrategyTemplate,
   TransportScope,
 } from "./types";
 
@@ -39,7 +43,43 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   bypass_domains: "",
   system_proxy: true,
   minimize_to_tray: true,
+  lan_user: "milayo",
+  lan_pass: "",
+  autostart: false,
+  auto_connect: false,
+  hotkey_enabled: true,
+  dns_provider: "auto",
+  custom_doh_url: "",
+  ai_dot_sni: "auto",
+  dns_fallback_ip: "1.1.1.1",
+  suppress_aaaa: true,
+  saved_strategies: [],
 };
+
+const DNS_PROVIDERS: { id: string; label: string }[] = [
+  { id: "auto", label: "Auto (встроенный набор)" },
+  { id: "adguard", label: "AdGuard DNS" },
+  { id: "yandex", label: "Яндекс DNS" },
+  { id: "comss", label: "Comss DNS" },
+  { id: "cloudflare", label: "Cloudflare 1.1.1.1" },
+  { id: "quad9", label: "Quad9" },
+  { id: "google", label: "Google Public DNS" },
+  { id: "malw", label: "Malw (Anti-malware)" },
+  { id: "xbox", label: "Xbox DNS" },
+  { id: "astracat", label: "AstraCat DNS" },
+  { id: "custom", label: "Свой DoH URL (HTTPS)" },
+];
+
+function generateLanPassword(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) {
+    out += alphabet[b % alphabet.length];
+  }
+  return out;
+}
 
 const MODES: { id: RoutingMode; title: string; badge?: string; desc: string }[] = [
   {
@@ -61,7 +101,7 @@ const MODES: { id: RoutingMode; title: string; badge?: string; desc: string }[] 
   {
     id: "masque",
     title: "WARP MASQUE",
-    desc: "Туннель Cloudflare поверх HTTP/3 (QUIC) или резервный HTTP/2 TCP",
+    desc: "Туннель Cloudflare поверх HTTP/3 (QUIC) или HTTP/2 TCP; в TUN — системный туннель всего ПК",
   },
 ];
 
@@ -111,6 +151,7 @@ export default function App() {
     api_addr: null,
     conflicting_tuns: [],
     log_file_path: "",
+    api_token_path: "",
     status: null,
   });
   const [presets, setPresets] = useState<PresetItem[]>([]);
@@ -126,6 +167,18 @@ export default function App() {
   const [awgProbe, setAwgProbe] = useState<AwgProbeResult | null>(null);
   const [awgBusy, setAwgBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [importText, setImportText] = useState("");
+  const [catalog, setCatalog] = useState<StrategyTemplate[]>([]);
+  const [remoteCatalog, setRemoteCatalog] = useState<RemoteCatalog | null>(null);
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [savedName, setSavedName] = useState("");
+  const [batchBusy, setBatchBusy] = useState<false | "builtin" | "remote">(false);
+  const [batchReport, setBatchReport] = useState<BatchTestReport | null>(null);
+  const [batchSource, setBatchSource] = useState<"builtin" | "remote">("builtin");
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const settingsRef = useRef<DesktopSettings>(DEFAULT_SETTINGS);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -156,15 +209,23 @@ export default function App() {
     let active = true;
     (async () => {
       try {
-        const [loaded, loadedPresets, initialState] = await Promise.all([
+        const [loaded, loadedPresets, loadedCatalog, initialState] = await Promise.all([
           invoke<DesktopSettings>("get_settings"),
           invoke<PresetItem[]>("get_presets"),
+          invoke<StrategyTemplate[]>("get_strategy_catalog"),
           invoke<AppRuntimeState>("get_state"),
         ]);
         if (!active) return;
-        setSettings(loaded);
-        setDslInput(loaded.custom_dsl || "");
+        // New fields may be absent in settings files written by older versions.
+        const merged: DesktopSettings = { ...DEFAULT_SETTINGS, ...loaded };
+        merged.saved_strategies = Array.isArray(loaded.saved_strategies)
+          ? loaded.saved_strategies
+          : [];
+        settingsRef.current = merged;
+        setSettings(merged);
+        setDslInput(merged.custom_dsl || "");
         setPresets(loadedPresets);
+        setCatalog(loadedCatalog);
         setRuntime(initialState);
       } catch (err) {
         showToast(`Не удалось загрузить настройки: ${String(err)}`);
@@ -196,22 +257,26 @@ export default function App() {
   }, [tab, refreshLogs]);
 
   const updateSettings = useCallback(
-    async (patch: Partial<DesktopSettings>) => {
-      const next = { ...settings, ...patch };
+    async (patch: Partial<DesktopSettings>): Promise<DesktopSettings> => {
+      const next = { ...settingsRef.current, ...patch };
+      settingsRef.current = next;
       setSettings(next);
       try {
         await invoke("save_settings", { settings: next });
       } catch (err) {
         showToast(`Ошибка сохранения: ${String(err)}`);
       }
+      return next;
     },
-    [settings, showToast],
+    [showToast],
   );
 
   const isBusy = runtime.phase === "starting" || runtime.phase === "stopping";
   const isRunning = runtime.phase === "running";
   const needsAdminForTun = settings.transport_scope === "tun" && !runtime.is_admin;
   const needsWintunForTun = settings.transport_scope === "tun" && !runtime.wintun_path;
+  const needsLanPassword =
+    settings.lan_share && settings.transport_scope === "local" && !settings.lan_pass.trim();
 
   const handleTogglePower = async () => {
     if (isBusy) return;
@@ -230,8 +295,9 @@ export default function App() {
 
     setRuntime((r) => ({ ...r, phase: "starting", error: null }));
     try {
-      await invoke("save_settings", { settings });
-      const next = await invoke<AppRuntimeState>("start_engine", { settings });
+      const current = settingsRef.current;
+      await invoke("save_settings", { settings: current });
+      const next = await invoke<AppRuntimeState>("start_engine", { settings: current });
       setRuntime(next);
       showToast("Mila YO запущен");
     } catch (err) {
@@ -259,7 +325,9 @@ export default function App() {
 
   const handleRelaunchAdmin = async () => {
     try {
-      await invoke("save_settings", { settings: { ...settings, transport_scope: "tun" } });
+      const next = { ...settingsRef.current, transport_scope: "tun" as TransportScope };
+      await updateSettings(next);
+      await invoke("save_settings", { settings: next });
       await invoke("relaunch_as_admin", { autoTun: true });
     } catch (err) {
       showToast(`Не удалось запросить права администратора: ${String(err)}`);
@@ -282,7 +350,7 @@ export default function App() {
   const handleRunChannelProbe = async () => {
     setProbeBusy(true);
     try {
-      await invoke("save_settings", { settings });
+      await invoke("save_settings", { settings: settingsRef.current });
       const rep = await invoke<NetworkProbeReport>("run_channel_probe");
       setChannelProbe(rep);
       showToast(`Тест каналов завершён (${rep.elapsed_ms} мс)`);
@@ -314,11 +382,46 @@ export default function App() {
 
   const handleRescanAutopilot = async () => {
     try {
+      setDslInput("");
+      await updateSettings({ custom_dsl: "", autopilot_enabled: true });
       await invoke("trigger_rescan");
       showToast("Запущено пересканирование Автопилота");
       await refreshState();
     } catch (err) {
       showToast(String(err));
+    }
+  };
+
+  const handleToggleLanShare = async (enabled: boolean) => {
+    if (!enabled) {
+      await updateSettings({ lan_share: false });
+      return;
+    }
+    const current = settingsRef.current;
+    const pass = current.lan_pass.trim() ? current.lan_pass : generateLanPassword();
+    await updateSettings({
+      lan_share: true,
+      lan_user: current.lan_user.trim() || "milayo",
+      lan_pass: pass,
+    });
+  };
+
+  const handleImportSettings = async () => {
+    const payload = importText.trim();
+    if (!payload) {
+      showToast("Вставьте JSON настроек для импорта");
+      return;
+    }
+    try {
+      const imported = await invoke<DesktopSettings>("import_settings", { payload });
+      const merged: DesktopSettings = { ...DEFAULT_SETTINGS, ...imported };
+      settingsRef.current = merged;
+      setSettings(merged);
+      setDslInput(merged.custom_dsl || "");
+      setImportText("");
+      showToast("Настройки импортированы");
+    } catch (err) {
+      showToast(`Ошибка импорта: ${String(err)}`);
     }
   };
 
@@ -335,11 +438,20 @@ export default function App() {
         });
         const parsed = JSON.parse(res);
         if (parsed.ok) {
-          showToast(
-            clean.length > 0
-              ? `Применена ручная стратегия (${parsed.groups ?? 1} гр.)`
-              : "Автопилот снова активен",
-          );
+          const winWarnings: string[] = Array.isArray(parsed.windows_warnings)
+            ? parsed.windows_warnings
+            : [];
+          if (clean.length > 0) {
+            showToast(
+              winWarnings.length > 0
+                ? `Стратегия применена, но ${winWarnings.length} флаг(ов) не работают на Windows: ${winWarnings[0]}`
+                : `Применена ручная стратегия (${parsed.groups ?? 1} гр.)`,
+            );
+          } else if (parsed.autopilot_enabled === false) {
+            showToast("Стратегия снята, но Автопилот был отключён при запуске — перезапустите подключение");
+          } else {
+            showToast("Автопилот снова активен");
+          }
         } else {
           showToast(`Ошибка DSL: ${parsed.error}`);
         }
@@ -349,6 +461,73 @@ export default function App() {
     } else {
       showToast(clean.length > 0 ? "Ручная стратегия сохранена" : "Включён режим Автопилота");
     }
+  };
+
+  const handleLoadRemoteCatalog = async () => {
+    setRemoteBusy(true);
+    setRemoteError(null);
+    try {
+      const cat = await invoke<RemoteCatalog>("fetch_remote_strategies", {
+        url: remoteUrl.trim() ? remoteUrl.trim() : null,
+      });
+      setRemoteCatalog(cat);
+      showToast(`Загружено стратегий: ${cat.entries.length}`);
+    } catch (err) {
+      setRemoteError(String(err));
+      showToast(`Каталог: ${String(err)}`);
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const handleBatchTest = async (source: "builtin" | "remote") => {
+    const entries = source === "remote" ? remoteCatalog?.entries ?? [] : catalog;
+    const strategies = entries.map((e) => e.dsl).slice(0, 80);
+    if (strategies.length === 0) {
+      showToast(source === "remote" ? "Сначала загрузите онлайн-каталог" : "Каталог пуст");
+      return;
+    }
+    setBatchBusy(source);
+    setBatchError(null);
+    setBatchSource(source);
+    try {
+      const rep = await invoke<BatchTestReport>("batch_test_strategies", {
+        strategies,
+        mobile: settingsRef.current.dpi_preset === "mobile",
+        timeoutMs: 5000,
+      });
+      setBatchReport(rep);
+      showToast(
+        rep.best_dsl
+          ? `Лучшая найдена: OK ${rep.ok_count}/${rep.tested} за ${(rep.elapsed_ms / 1000).toFixed(1)} с`
+          : `Ни одна из ${rep.tested} стратегий не прошла пробу`,
+      );
+    } catch (err) {
+      setBatchError(String(err));
+      showToast(`Батч-тест: ${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleSaveCurrentStrategy = async () => {
+    const dsl = dslInput.trim();
+    if (!dsl) {
+      showToast("Введите DSL-стратегию для сохранения");
+      return;
+    }
+    const name = (savedName.trim() || `Моя стратегия ${new Date().toLocaleTimeString("ru-RU")}`).slice(0, 48);
+    const existing = settingsRef.current.saved_strategies ?? [];
+    const item: SavedStrategy = { id: `saved_${Date.now()}`, name, dsl };
+    const next = [item, ...existing.filter((s) => s.name !== name)].slice(0, 32);
+    setSavedName("");
+    await updateSettings({ saved_strategies: next });
+    showToast(`Сохранено: ${name}`);
+  };
+
+  const handleDeleteSavedStrategy = async (id: string) => {
+    const next = (settingsRef.current.saved_strategies ?? []).filter((s) => s.id !== id);
+    await updateSettings({ saved_strategies: next });
   };
 
   const handleTestDsl = async () => {
@@ -433,7 +612,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Mila YO</div>
-            <div className="brand-sub">v0.3.1 · MIT</div>
+            <div className="brand-sub">v0.5.2 · MIT</div>
           </div>
         </div>
 
@@ -601,7 +780,11 @@ export default function App() {
                 <button
                   type="button"
                   className={`power-btn ${isRunning ? "is-running" : ""}`}
-                  disabled={isBusy || (!isRunning && (needsAdminForTun || needsWintunForTun))}
+                  disabled={
+                    isBusy ||
+                    (!isRunning &&
+                      (needsAdminForTun || needsWintunForTun || needsLanPassword))
+                  }
                   onClick={() => void handleTogglePower()}
                 >
                   {isBusy
@@ -613,6 +796,24 @@ export default function App() {
                       : "Подключить"}
                 </button>
               </section>
+
+              {needsLanPassword && (
+                <div className="banner warn">
+                  <span>
+                    Для раздачи прокси в локальную сеть нужен логин и пароль (обязательная
+                    аутентификация mixed-прокси).
+                  </span>
+                  {!isRunning && !isBusy && (
+                    <button
+                      type="button"
+                      className="btn btn-warn btn-sm"
+                      onClick={() => void handleToggleLanShare(true)}
+                    >
+                      Сгенерировать пароль
+                    </button>
+                  )}
+                </div>
+              )}
 
               {needsAdminForTun && (
                 <div className="banner warn">
@@ -1058,6 +1259,286 @@ export default function App() {
                     {dslTestResult}
                   </pre>
                 )}
+
+                <div style={{ borderTop: "1px solid var(--stroke)", marginTop: 14, paddingTop: 12 }}>
+                  <h3 className="card-title" style={{ fontSize: 14 }}>Мои стратегии</h3>
+                  <div className="row-actions" style={{ marginTop: 6 }}>
+                    <input
+                      className="input mono"
+                      style={{ flex: "1 1 180px" }}
+                      value={savedName}
+                      onChange={(e) => setSavedName(e.target.value)}
+                      placeholder="Название стратегии"
+                      maxLength={48}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void handleSaveCurrentStrategy()}
+                    >
+                      Сохранить текущую DSL
+                    </button>
+                  </div>
+                  {(settings.saved_strategies ?? []).length === 0 ? (
+                    <p className="card-sub" style={{ marginTop: 6 }}>
+                      Сохранённых стратегий пока нет — введите DSL выше и нажмите «Сохранить».
+                    </p>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                      {(settings.saved_strategies ?? []).map((s) => (
+                        <div key={s.id} className="endpoint-box">
+                          <span className="endpoint-label">{s.name}</span>
+                          <span className="endpoint-value mono" style={{ fontSize: 11.5 }}>{s.dsl}</span>
+                          <div className="endpoint-actions">
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => setDslInput(s.dsl)}
+                            >
+                              В редактор
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              onClick={() => void handleApplyDsl(s.dsl)}
+                            >
+                              Применить
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void handleDeleteSavedStrategy(s.id)}
+                            >
+                              Удалить
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ borderTop: "1px solid var(--stroke)", marginTop: 14, paddingTop: 12 }}>
+                  <div className="card-header">
+                    <div>
+                      <h3 className="card-title" style={{ fontSize: 14 }}>Каталог встроенных стратегий</h3>
+                      <p className="card-sub">
+                        Готовые Windows-совместимые шаблоны + пресеты Vela. Жёлтый значок — есть
+                        флаги, которые на Windows работают иначе.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={batchBusy !== false || catalog.length === 0}
+                      onClick={() => void handleBatchTest("builtin")}
+                    >
+                      {batchBusy === "builtin" ? "Тестируем…" : "Батч-тест встроенных"}
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {catalog.map((t) => (
+                      <div key={t.id} className="endpoint-box">
+                        <div className="mode-head">
+                          <span className="endpoint-label">{t.name}</span>
+                          <span className={`badge ${t.windows_warnings.length > 0 ? "warn" : "ok"}`}>
+                            {t.windows_warnings.length > 0 ? `Windows: ${t.windows_warnings.length} нюанс(ов)` : "Windows OK"}
+                          </span>
+                        </div>
+                        <span className="card-sub">{t.description}</span>
+                        <span className="endpoint-value mono" style={{ fontSize: 11.5 }}>{t.dsl}</span>
+                        {t.windows_warnings.length > 0 && (
+                          <span className="card-sub" style={{ color: "var(--warn, #d97706)" }}>
+                            {t.windows_warnings.join(" · ")}
+                          </span>
+                        )}
+                        <div className="endpoint-actions">
+                          <button type="button" className="btn btn-sm" onClick={() => setDslInput(t.dsl)}>
+                            В редактор
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => void handleApplyDsl(t.dsl)}
+                          >
+                            Применить
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ borderTop: "1px solid var(--stroke)", marginTop: 14, paddingTop: 12 }}>
+                  <div className="card-header">
+                    <div>
+                      <h3 className="card-title" style={{ fontSize: 14 }}>Онлайн-каталог (proxytest_strategies.list)</h3>
+                      <p className="card-sub">
+                        Загружает публичный список ByeByeDPI (jsDelivr → GitHub) или свой HTTPS-URL.
+                        Каждая стратегия проверяется парсером vela-dpi; лимит 256 КБ / 200 стратегий.
+                      </p>
+                    </div>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={
+                          batchBusy !== false ||
+                          remoteBusy ||
+                          !remoteCatalog ||
+                          remoteCatalog.entries.length === 0
+                        }
+                        onClick={() => void handleBatchTest("remote")}
+                      >
+                        {batchBusy === "remote" ? "Тестируем…" : "Батч-тест онлайн-каталога"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={remoteBusy || batchBusy !== false}
+                        onClick={() => void handleLoadRemoteCatalog()}
+                      >
+                        {remoteBusy ? "Загружаем…" : "Загрузить каталог"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="remote-catalog-url">Свой HTTPS-URL (опционально)</label>
+                    <input
+                      id="remote-catalog-url"
+                      className="input mono"
+                      value={remoteUrl}
+                      onChange={(e) => setRemoteUrl(e.target.value)}
+                      placeholder="https://example.com/strategies.list"
+                    />
+                  </div>
+                  {remoteError && (
+                    <div className="banner err" style={{ marginTop: 8 }}>
+                      <span className="mono">{remoteError}</span>
+                    </div>
+                  )}
+                  {remoteCatalog && (
+                    <>
+                      <p className="card-sub" style={{ marginTop: 8 }}>
+                        Загружено {remoteCatalog.entries.length} стратегий из{" "}
+                        <span className="mono">{remoteCatalog.source_url}</span>
+                      </p>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                        {remoteCatalog.entries.map((t) => (
+                          <div key={t.id} className="endpoint-box">
+                            <div className="mode-head">
+                              <span className="endpoint-label">{t.name}</span>
+                              {t.windows_warnings.length > 0 && (
+                                <span className="badge warn">
+                                  Windows: {t.windows_warnings.length}
+                                </span>
+                              )}
+                            </div>
+                            <span className="endpoint-value mono" style={{ fontSize: 11.5 }}>{t.dsl}</span>
+                            <div className="endpoint-actions">
+                              <button type="button" className="btn btn-sm" onClick={() => setDslInput(t.dsl)}>
+                                В редактор
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => void handleApplyDsl(t.dsl)}
+                              >
+                                Применить
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {(batchError || batchReport) && (
+                  <div style={{ borderTop: "1px solid var(--stroke)", marginTop: 14, paddingTop: 12 }}>
+                    <div className="card-header">
+                      <div>
+                        <h3 className="card-title" style={{ fontSize: 14 }}>
+                          Батч-тест: {batchSource === "remote" ? "онлайн-каталог" : "встроенные стратегии"}
+                        </h3>
+                        {batchReport && (
+                          <p className="card-sub">
+                            Проверено {batchReport.tested}, прошло {batchReport.ok_count}, время{" "}
+                            {(batchReport.elapsed_ms / 1000).toFixed(1)} с. Рейтинг: OK → без
+                            Windows-ограничений → доля пройденных доменов → RTT рукопожатия.
+                          </p>
+                        )}
+                      </div>
+                      {batchReport?.best_dsl && (
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setDslInput(batchReport.best_dsl ?? "")}
+                          >
+                            Лучшую в редактор
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => void handleApplyDsl(batchReport.best_dsl)}
+                          >
+                            Применить лучшую
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {batchError && (
+                      <div className="banner err" style={{ marginTop: 6 }}>
+                        <span className="mono">{batchError}</span>
+                      </div>
+                    )}
+                    {batchReport?.best_dsl && (
+                      <div className="banner ok" style={{ marginTop: 6 }}>
+                        <span className="mono">{batchReport.best_dsl}</span>
+                      </div>
+                    )}
+                    {batchReport && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                        {batchReport.results.slice(0, 10).map((r, i) => (
+                          <div key={`${r.index}-${i}`} className="endpoint-box">
+                            <div className="mode-head">
+                              <span className="endpoint-label">
+                                #{i + 1} · {r.rtt_ms} мс · {r.domains_passed}/{r.domains_total}
+                                {r.windows_warnings.length > 0
+                                  ? ` · Windows-нюансов: ${r.windows_warnings.length}`
+                                  : ""}
+                              </span>
+                              <span className={`badge ${r.ok ? "ok" : "err"}`}>
+                                {r.ok ? "OK" : "FAIL"}
+                              </span>
+                            </div>
+                            <span className="endpoint-value mono" style={{ fontSize: 11.5 }}>
+                              {r.dsl}
+                            </span>
+                            {!r.ok && r.error && <span className="card-sub">{r.error}</span>}
+                            <div className="endpoint-actions">
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => setDslInput(r.dsl)}
+                              >
+                                В редактор
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => void handleApplyDsl(r.dsl)}
+                              >
+                                Применить
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </section>
             </>
           )}
@@ -1102,6 +1583,66 @@ export default function App() {
                     onChange={(e) => void updateSettings({ game_smart_dns: e.target.checked })}
                   />
                 </div>
+                <div className="form-grid" style={{ marginTop: 10 }}>
+                  <div className="field">
+                    <label htmlFor="dns-provider">DoH-провайдер Smart-DNS</label>
+                    <select
+                      id="dns-provider"
+                      className="input"
+                      value={settings.dns_provider}
+                      onChange={(e) => void updateSettings({ dns_provider: e.target.value })}
+                    >
+                      {DNS_PROVIDERS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="dns-fallback">Резервный UDP DNS (IP)</label>
+                    <input
+                      id="dns-fallback"
+                      className="input mono"
+                      value={settings.dns_fallback_ip}
+                      onChange={(e) => void updateSettings({ dns_fallback_ip: e.target.value })}
+                      placeholder="1.1.1.1"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="ai-dot-sni">AI Smart-DNS DoT SNI</label>
+                    <input
+                      id="ai-dot-sni"
+                      className="input mono"
+                      value={settings.ai_dot_sni}
+                      onChange={(e) => void updateSettings({ ai_dot_sni: e.target.value })}
+                      placeholder="auto (dns.magicdns.ru → d.webshiftvpn.ru)"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="custom-doh">Свой DoH URL (для провайдера «custom»)</label>
+                    <input
+                      id="custom-doh"
+                      className="input mono"
+                      value={settings.custom_doh_url}
+                      onChange={(e) => void updateSettings({ custom_doh_url: e.target.value })}
+                      placeholder="https://dns.example/dns-query"
+                    />
+                  </div>
+                </div>
+                <div className="toggle-row">
+                  <div>
+                    <strong>Подавлять AAAA/HTTPS (IPv6 sinkhole)</strong>
+                    <div className="card-sub">
+                      Убирает IPv6-ответы и отклоняет IPv6 внутри TUN, чтобы приложения сразу шли по IPv4
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.suppress_aaaa}
+                    onChange={(e) => void updateSettings({ suppress_aaaa: e.target.checked })}
+                  />
+                </div>
                 <div className="toggle-row">
                   <div>
                     <strong>Telegram MTProto WS Proxy</strong>
@@ -1115,20 +1656,54 @@ export default function App() {
                 </div>
                 <div className="toggle-row">
                   <div>
-                    <strong>Раздавать SOCKS5 в локальную сеть (0.0.0.0)</strong>
-                    <div className="card-sub">Для телевизора, телефона и других устройств в Wi-Fi</div>
+                    <strong>Раздавать mixed-прокси в локальную сеть (0.0.0.0, с паролем)</strong>
+                    <div className="card-sub">
+                      Только локальный режим: HTTP/SOCKS5 для телевизора и телефона. Smart-DNS, TG WS
+                      и MASQUE остаются на 127.0.0.1. Без логина/пароля mixed-прокси не откроется.
+                    </div>
                   </div>
                   <input
                     type="checkbox"
                     checked={settings.lan_share}
-                    onChange={(e) => void updateSettings({ lan_share: e.target.checked })}
+                    onChange={(e) => void handleToggleLanShare(e.target.checked)}
                   />
                 </div>
+                {settings.lan_share && settings.transport_scope === "local" && (
+                  <div className="form-grid" style={{ marginBottom: 8 }}>
+                    <div className="field">
+                      <label htmlFor="lan-user">Логин для LAN-прокси</label>
+                      <input
+                        id="lan-user"
+                        className="input mono"
+                        value={settings.lan_user}
+                        onChange={(e) => void updateSettings({ lan_user: e.target.value })}
+                        placeholder="milayo"
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="lan-pass">Пароль для LAN-прокси</label>
+                      <input
+                        id="lan-pass"
+                        className="input mono"
+                        value={settings.lan_pass}
+                        onChange={(e) => void updateSettings({ lan_pass: e.target.value })}
+                        placeholder="Сгенерируйте пароль"
+                      />
+                    </div>
+                    <div className="field" style={{ gridColumn: "1 / -1" }}>
+                      <span className="card-sub mono">
+                        Для клиентов: socks5://{settings.lan_user || "milayo"}:
+                        {settings.lan_pass || "…"}@&lt;IP-этого-ПК&gt;:{settings.socks_port} (SOCKS4a
+                        отключён при включённой аутентификации)
+                      </span>
+                    </div>
+                  </div>
+                )}
                 <div className="toggle-row">
                   <div>
                     <strong>Автонастройка системного прокси Windows (без UAC)</strong>
                     <div className="card-sub">
-                      Прописывает SOCKS5 в параметрах Windows для браузеров и возвращает обратно при остановке
+                      Прописывает HTTP/HTTPS-прокси (CONNECT) в параметрах Windows для браузеров и возвращает обратно при остановке; при аварийном завершении восстанавливает watchdog-процесс
                     </div>
                   </div>
                   <input
@@ -1148,10 +1723,45 @@ export default function App() {
                     onChange={(e) => void updateSettings({ minimize_to_tray: e.target.checked })}
                   />
                 </div>
+                <div className="toggle-row">
+                  <div>
+                    <strong>Запускать при входе в Windows (свёрнуто в трей)</strong>
+                    <div className="card-sub">Запись в HKCU\...\Run с аргументом --minimized</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autostart}
+                    onChange={(e) => void updateSettings({ autostart: e.target.checked })}
+                  />
+                </div>
+                <div className="toggle-row">
+                  <div>
+                    <strong>Автоматически подключаться при запуске</strong>
+                    <div className="card-sub">
+                      Сразу запускает движок с сохранёнными настройками (для TUN всё равно нужны права администратора)
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_connect}
+                    onChange={(e) => void updateSettings({ auto_connect: e.target.checked })}
+                  />
+                </div>
+                <div className="toggle-row">
+                  <div>
+                    <strong>Глобальная горячая клавиша Ctrl+Alt+M</strong>
+                    <div className="card-sub">Включает/выключает подключение из любого приложения</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.hotkey_enabled}
+                    onChange={(e) => void updateSettings({ hotkey_enabled: e.target.checked })}
+                  />
+                </div>
 
                 <div className="form-grid" style={{ marginTop: 12 }}>
                   <div className="field">
-                    <label htmlFor="socks-port">Порт SOCKS5 DPI</label>
+                    <label htmlFor="socks-port">Порт локального прокси (HTTP + SOCKS5)</label>
                     <input
                       id="socks-port"
                       type="number"
@@ -1238,13 +1848,22 @@ export default function App() {
                       value={settings.masque_sni}
                       onChange={(e) => void updateSettings({ masque_sni: e.target.value })}
                     />
+                    <span className="card-sub">
+                      Если провайдер блокирует SNI <code>consumer-masque.cloudflareclient.com</code>,
+                      Mila YO автоматически переключится на <code>www.cloudflare.com</code> (тот же
+                      endpoint и WARP-ключ). Поддерживаются HTTP/3 (рекомендуется) и HTTP/2-фолбэк.
+                    </span>
                   </div>
                 </div>
 
                 <div className="toggle-row" style={{ marginTop: 8 }}>
                   <div>
-                    <strong>WARP MASQUE поверх HTTP/2 (TCP)</strong>
-                    <div className="card-sub">Резервный режим, если провайдер режет UDP/QUIC</div>
+                    <strong>Принудительно WARP MASQUE поверх HTTP/2 (TCP)</strong>
+                    <div className="card-sub">
+                      Если выключено: сначала HTTP/3 (QUIC), при блокировке UDP — автоматический
+                      переход на HTTP/2. Работает и в локальном прокси, и в системном TUN
+                      («Системный TUN» + режим «WARP MASQUE» = полный туннель всего ПК).
+                    </div>
                   </div>
                   <input
                     type="checkbox"
@@ -1309,7 +1928,7 @@ export default function App() {
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="bypass-domains">Напрямую без WARP (домены через запятую)</label>
+                    <label htmlFor="bypass-domains">Напрямую без DPI/WARP (домены через запятую; работает в локальном режиме и TUN DPI/гибрид)</label>
                     <input
                       id="bypass-domains"
                       className="input mono"
@@ -1368,6 +1987,12 @@ export default function App() {
                       {doctor?.autopilot_store_exists ? "Есть" : "Пуст"}
                     </div>
                   </div>
+                  <div className="metric-tile">
+                    <div className="metric-label">API-токен (Bearer)</div>
+                    <div className="metric-val mono" style={{ fontSize: 11 }}>
+                      {runtime.api_token_path || "—"}
+                    </div>
+                  </div>
                 </div>
 
                 {doctor && (
@@ -1398,6 +2023,47 @@ export default function App() {
                     </tbody>
                   </table>
                 )}
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div>
+                    <h2 className="card-title">Экспорт и импорт настроек (JSON)</h2>
+                    <p className="card-sub">
+                      Резервная копия всех параметров Mila YO (включая LAN-креды и выбранный режим).
+                      Не передавайте резервную копию посторонним.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      void handleCopy(JSON.stringify(settings, null, 2), "настройки JSON")
+                    }
+                  >
+                    Скопировать настройки
+                  </button>
+                </div>
+                <div className="field">
+                  <label htmlFor="import-settings">Вставьте JSON для импорта</label>
+                  <textarea
+                    id="import-settings"
+                    className="textarea"
+                    value={importText}
+                    onChange={(e) => setImportText(e.target.value)}
+                    placeholder='{"theme":"daylight", ...}'
+                  />
+                </div>
+                <div className="row-actions" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!importText.trim()}
+                    onClick={() => void handleImportSettings()}
+                  >
+                    Импортировать настройки
+                  </button>
+                </div>
               </section>
 
               <section className="card">

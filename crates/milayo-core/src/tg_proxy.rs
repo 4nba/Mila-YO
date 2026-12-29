@@ -66,6 +66,10 @@ impl TgWsProxyServer {
             "--pool-size".to_owned(),
             "0".to_owned(),
         ];
+        if cfg.bind_addr.ip().is_loopback() {
+            parts.push("--link-ip".to_owned());
+            parts.push("127.0.0.1".to_owned());
+        }
         if let Some(sec) = cfg.secret.as_deref() {
             let trimmed = sec.trim();
             if !trimmed.is_empty() {
@@ -103,6 +107,7 @@ impl TgWsProxyServer {
         let tg_cfg = TgConfig::try_from_cli_line(&cli_line)
             .map_err(|e| anyhow::anyhow!("invalid tg-ws-proxy config: {e}"))?;
 
+        let cfg_bind_loopback = cfg.bind_addr.ip().is_loopback();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (listen_tx, listen_rx) = oneshot::channel::<ListenInfo>();
         let info_holder: Arc<Mutex<Option<TgProxyInfo>>> = Arc::new(Mutex::new(None));
@@ -123,9 +128,14 @@ impl TgWsProxyServer {
             };
 
             let res = run_with_listen(tg_cfg, shutdown_fut, move |li| {
+                let tg_link = if cfg_bind_loopback {
+                    normalize_loopback_tg_link(&li.tg_link, li.addr.port())
+                } else {
+                    li.tg_link.clone()
+                };
                 let snapshot = TgProxyInfo {
                     listen_addr: li.addr,
-                    tg_link: li.tg_link.clone(),
+                    tg_link,
                     socks_addr: li.socks_addr,
                 };
                 *info_for_cb.lock() = Some(snapshot);
@@ -151,10 +161,15 @@ impl TgWsProxyServer {
 
         match tokio::time::timeout(bind_timeout, listen_rx).await {
             Ok(Ok(li)) => {
+                let logged_link = info_holder
+                    .lock()
+                    .as_ref()
+                    .map(|i| redact_tg_link(&i.tg_link))
+                    .unwrap_or_else(|| redact_tg_link(&li.tg_link));
                 info!(
                     addr = %li.addr,
                     socks = ?li.socks_addr,
-                    link = %li.tg_link,
+                    link = %logged_link,
                     "Telegram MTProto WS proxy started"
                 );
                 Ok(Self {
@@ -195,7 +210,8 @@ impl TgWsProxyServer {
             Some(i) => serde_json::json!({
                 "running": is_running,
                 "listen": i.listen_addr.to_string(),
-                "tgLink": i.tg_link,
+                "tgLink": redact_tg_link(&i.tg_link),
+                "tgLinkRedacted": true,
                 "socks": i.socks_addr.map(|s| s.to_string()),
                 "error": err,
             })
@@ -213,5 +229,69 @@ impl TgWsProxyServer {
         let _ = tokio::time::timeout(Duration::from_millis(800), self.task).await;
         self.running.store(false, Ordering::Release);
         info!("Telegram MTProto WS proxy stopped");
+    }
+}
+
+/// Masks the MTProto secret in a `tg://proxy?...` link before exposing it in unauthenticated
+/// telemetry (`/status`). The full link is still returned to the owner through Tauri state.
+pub fn redact_tg_link(raw_link: &str) -> String {
+    let mut out = raw_link.to_owned();
+    if let Some(start) = out.find("secret=") {
+        let val_start = start + "secret=".len();
+        let val_end = out[val_start..]
+            .find('&')
+            .map(|i| val_start + i)
+            .unwrap_or(out.len());
+        out.replace_range(val_start..val_end, "***redacted***");
+    }
+    out
+}
+
+fn normalize_loopback_tg_link(raw_link: &str, port: u16) -> String {
+    let mut out = raw_link.to_owned();
+    if let Some(start) = out.find("server=") {
+        let val_start = start + "server=".len();
+        let val_end = out[val_start..]
+            .find('&')
+            .map(|i| val_start + i)
+            .unwrap_or(out.len());
+        out.replace_range(val_start..val_end, "127.0.0.1");
+    }
+    let port_pat = format!("port={port}");
+    if !out.contains(&port_pat)
+        && let Some(start) = out.find("port=")
+    {
+        let val_start = start + "port=".len();
+        let val_end = out[val_start..]
+            .find('&')
+            .map(|i| val_start + i)
+            .unwrap_or(out.len());
+        out.replace_range(val_start..val_end, &port.to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_loopback_tg_link_server_and_port() {
+        let raw = "tg://proxy?server=198.18.0.1&port=443&secret=ee1234";
+        let norm = normalize_loopback_tg_link(raw, 1443);
+        assert_eq!(norm, "tg://proxy?server=127.0.0.1&port=1443&secret=ee1234");
+    }
+
+    #[test]
+    fn redacts_secret_from_public_telemetry_link() {
+        let raw = "tg://proxy?server=127.0.0.1&port=1443&secret=ee0123456789abcdef";
+        assert_eq!(
+            redact_tg_link(raw),
+            "tg://proxy?server=127.0.0.1&port=1443&secret=***redacted***"
+        );
+        assert_eq!(
+            redact_tg_link("tg://proxy?server=127.0.0.1"),
+            "tg://proxy?server=127.0.0.1"
+        );
     }
 }

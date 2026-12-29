@@ -10,3 +10,5 @@
 *.conf
 masque-config.json
 autopilot-triplets.tsv
+
+/tools/

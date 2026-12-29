@@ -1,0 +1,18 @@
+diff --git a/crates/usque-masque/src/h2.rs b/crates/usque-masque/src/h2.rs
+--- a/crates/usque-masque/src/h2.rs
++++ b/crates/usque-masque/src/h2.rs
+@@ -113,7 +113,14 @@
+         let mut reader = CapsuleReader::new();
+         loop {
+             match recv_stream.data().await {
+                 Some(Ok(data)) => {
++                    // `h2` requires the application to release flow-control capacity explicitly;
++                    // without this the server stops after the initial 65,535-byte connection
++                    // window and the tunnel silently stalls after ~64 KiB.
++                    let len = data.len();
++                    if let Err(err) = recv_stream.flow_control().release_capacity(len) {
++                        warn!("h2 release_capacity({len}) failed: {err}");
++                    }
+                     reader.push(data);
+                     let mut pushed = 0usize;
+                     while let Some(packet) = reader.next_ip_packet() {
