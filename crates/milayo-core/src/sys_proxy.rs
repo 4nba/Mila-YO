@@ -29,7 +29,7 @@ const DEFAULT_PROXY_OVERRIDE: &str = concat!(
     "*.vk.com;*.vk.me;*.userapi.com;*.vk-cdn.net;*.vkuseraudio.net;*.vkuservideo.net;",
     "*.yandex.net;*.yastatic.net;*.yandex.com;",
     "*.sberbank.com;*.sber.com;*.moex.com;*.tinkoff.com;",
-    "*.ozon.com;*.wbstatic.net;*.2gis.com;*.kaspersky.com;*.drweb.com;*.mycdn.me;",
+    "*.ozon.com;*.ozonusercontent.com;*.bitrix.info;*.wbstatic.net;*.2gis.com;*.kaspersky.com;*.drweb.com;*.mycdn.me;",
     "<local>"
 );
 

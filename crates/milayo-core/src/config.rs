@@ -57,7 +57,7 @@ pub struct MilaConfig {
     pub isp_asn: String,
     /// Path to persistent Autopilot triplet store file.
     pub store_path: PathBuf,
-    /// Enable Smart-DNS AI Geo-IP unlock (`dns.magicdns.ru` -> `d.webshiftvpn.ru` -> `dns.bezmezhau.com` -> backup).
+    /// Enable Smart-DNS AI Geo-IP unlock (`dns.magicdns.ru` -> `d.webshiftvpn.ru` -> `dns.bezmezhau.com` -> `free.pereval.top` -> backup).
     pub ai_smart_dns: bool,
     /// Enable Smart-DNS Game unlock.
     pub game_smart_dns: bool,
@@ -68,7 +68,7 @@ pub struct MilaConfig {
     pub dns_provider: String,
     /// Custom DoH URL (used when `dns_provider = "custom"`).
     pub custom_doh_url: String,
-    /// AI Smart-DNS DoT SNI front (`auto` = built-in cascade: `dns.magicdns.ru` -> `d.webshiftvpn.ru` -> `dns.bezmezhau.com` -> backup).
+    /// AI Smart-DNS DoT SNI front (`auto` = built-in cascade: `dns.magicdns.ru` -> `d.webshiftvpn.ru` -> `dns.bezmezhau.com` -> `free.pereval.top` -> backup).
     pub ai_dot_sni: String,
     /// Fallback plain-UDP resolver IP used when DoH is unreachable (default `1.1.1.1`).
     pub dns_fallback_ip: String,

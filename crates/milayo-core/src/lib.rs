@@ -93,6 +93,7 @@ fn ai_dot_bootstrap_for_sni(sni: &str) -> Vec<std::net::Ipv4Addr> {
         ],
         "d.webshiftvpn.ru" => vec![std::net::Ipv4Addr::new(31, 31, 207, 68)],
         "dns.bezmezhau.com" => vec![std::net::Ipv4Addr::new(143, 20, 64, 55)],
+        "free.pereval.top" => vec![std::net::Ipv4Addr::new(153, 80, 200, 170)],
         "dns.wlrus.cfd" => vec![
             std::net::Ipv4Addr::new(138, 124, 254, 134),
             std::net::Ipv4Addr::new(95, 85, 240, 254),

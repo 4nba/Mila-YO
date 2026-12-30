@@ -1771,7 +1771,7 @@ export default function App() {
                       className="input mono"
                       value={settings.ai_dot_sni}
                       onChange={(e) => void updateSettings({ ai_dot_sni: e.target.value })}
-                      placeholder="auto (dns.magicdns.ru → d.webshiftvpn.ru → dns.bezmezhau.com)"
+                      placeholder="auto (dns.magicdns.ru → d.webshiftvpn.ru → dns.bezmezhau.com → free.pereval.top)"
                     />
                   </div>
                   <div className="field">

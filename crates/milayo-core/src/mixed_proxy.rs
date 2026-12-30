@@ -49,6 +49,8 @@ const EXTRA_RU_DIRECT_DOMAINS: &[&str] = &[
     "moex.com",
     "tinkoff.com",
     "ozon.com",
+    "ozonusercontent.com",
+    "bitrix.info",
     "wildberries.by",
     "wildberries.kz",
     "wbstatic.net",
@@ -84,16 +86,45 @@ fn host_matches_domain_list(host: &str, domains: &[String]) -> bool {
     })
 }
 
-fn should_bypass_dpi(host: &str, cfg: &MixedSmartDns) -> bool {
+fn classify_bypass_flags(host: &str, cfg: &MixedSmartDns) -> (bool, bool) {
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    (cfg.direct_ai_bypass && vela_dns::is_ai_geo_restricted_domain(&clean))
-        || (cfg.direct_game_bypass && vela_dns::is_game_smart_dns_domain(&clean))
+    let is_ai_domain = cfg.direct_ai_bypass && vela_dns::is_ai_geo_restricted_domain(&clean);
+    let is_non_ai_bypass = (cfg.direct_game_bypass && vela_dns::is_game_smart_dns_domain(&clean))
         || (cfg.direct_ru_bypass && is_russian_bypass_domain(&clean))
-        || host_matches_domain_list(&clean, &cfg.bypass_domains)
+        || host_matches_domain_list(&clean, &cfg.bypass_domains);
+    (is_ai_domain, is_non_ai_bypass)
+}
+
+#[cfg(test)]
+fn should_bypass_dpi(host: &str, cfg: &MixedSmartDns) -> bool {
+    let (is_ai, is_non_ai) = classify_bypass_flags(host, cfg);
+    is_ai || is_non_ai
 }
 
 fn is_usable_direct_ip(ip: IpAddr) -> bool {
     !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()
+}
+
+/// Returns true when an IP belongs to Cloudflare or Google origin CDN ranges that ISPs commonly
+/// throttle/blackhole without DPI desync. Used to ensure an AI Smart-DNS domain only bypasses
+/// `vela-dpi` when the resolver actually returned an SNI-proxy IP rather than an unproxied CDN IP.
+fn is_origin_cdn_requiring_dpi(ip: IpAddr) -> bool {
+    let IpAddr::V4(v4) = ip else {
+        return false;
+    };
+    let [a, b, c, _] = v4.octets();
+    // Cloudflare anycast ranges
+    let is_cf = (a == 104 && (16..=31).contains(&b))
+        || (a == 172 && (64..=71).contains(&b))
+        || (a == 188 && b == 114 && (96..=99).contains(&c))
+        || (a == 162 && (158..=159).contains(&b))
+        || (a == 198 && b == 41 && c >= 128);
+    // Google origin ranges
+    let is_google = (a == 142 && (250..=251).contains(&b))
+        || (a == 172 && b == 217)
+        || (a == 216 && b == 58 && (192..=223).contains(&c))
+        || (a == 74 && b == 125);
+    is_cf || is_google
 }
 
 /// Unified local proxy accepting **HTTP CONNECT**, **plain HTTP proxy**, **SOCKS5**, and **SOCKS4/4a**
@@ -304,9 +335,8 @@ async fn resolve_via_smart_dns(
             is_ai_domain: false,
         };
     };
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let is_ai_domain = cfg.direct_ai_bypass && vela_dns::is_ai_geo_restricted_domain(&clean);
-    let try_direct = should_bypass_dpi(&clean, cfg);
+    let (is_ai_domain, is_non_ai_bypass) = classify_bypass_flags(host, cfg);
+    let try_direct = is_ai_domain || is_non_ai_bypass;
     if let Ok(ips) = tokio::time::timeout(
         SMART_DNS_TIMEOUT,
         cfg.resolver.resolve_diverse_ipv4_addrs(host),
@@ -317,7 +347,10 @@ async fn resolve_via_smart_dns(
         let direct_candidates: Vec<IpAddr> = if try_direct {
             ips.into_iter()
                 .map(IpAddr::V4)
-                .filter(|ip| is_usable_direct_ip(*ip))
+                .filter(|ip| {
+                    is_usable_direct_ip(*ip)
+                        && (is_non_ai_bypass || !is_origin_cdn_requiring_dpi(*ip))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -439,7 +472,11 @@ async fn dial_upstream_socks5(
             let retry_candidates: Vec<IpAddr> = retry_ips
                 .into_iter()
                 .map(IpAddr::V4)
-                .filter(|ip| is_usable_direct_ip(*ip) && !failed_first.contains(ip))
+                .filter(|ip| {
+                    is_usable_direct_ip(*ip)
+                        && !is_origin_cdn_requiring_dpi(*ip)
+                        && !failed_first.contains(ip)
+                })
                 .collect();
             if !retry_candidates.is_empty() {
                 let (stream2, _) =
@@ -1358,6 +1395,8 @@ mod tests {
         assert!(should_bypass_dpi("президент.xn--p1ai", &ru_only));
         assert!(should_bypass_dpi("vk.com", &ru_only));
         assert!(should_bypass_dpi("moex.com", &ru_only));
+        assert!(should_bypass_dpi("cdn1.ozonusercontent.com", &ru_only));
+        assert!(should_bypass_dpi("bitrix.info", &ru_only));
         assert!(!should_bypass_dpi("www.youtube.com", &ru_only));
         assert!(!should_bypass_dpi("discord.com", &ru_only));
 
@@ -1372,6 +1411,35 @@ mod tests {
         assert!(should_bypass_dpi("online.sberbank.ru.", &custom));
         assert!(should_bypass_dpi("lk.gosuslugi.ru", &custom));
         assert!(!should_bypass_dpi("notsberbank.ru", &custom));
+    }
+
+    #[test]
+    fn origin_cdn_filter_keeps_sni_proxies_direct_and_routes_cf_google_via_dpi() {
+        for proxy_ip in [
+            "109.120.187.249",
+            "217.144.190.216",
+            "31.31.207.68",
+            "143.20.64.55",
+            "31.58.216.201",
+            "162.35.51.215",
+        ] {
+            assert!(
+                !is_origin_cdn_requiring_dpi(proxy_ip.parse().unwrap()),
+                "SNI-proxy IP {proxy_ip} must stay direct"
+            );
+        }
+        for cdn_ip in [
+            "104.21.51.36",
+            "172.67.220.122",
+            "188.114.97.1",
+            "142.250.74.46",
+            "172.217.16.14",
+        ] {
+            assert!(
+                is_origin_cdn_requiring_dpi(cdn_ip.parse().unwrap()),
+                "unproxied CDN IP {cdn_ip} must stay on DPI"
+            );
+        }
     }
 
     #[test]
