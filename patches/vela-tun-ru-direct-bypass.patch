@@ -1,0 +1,16 @@
+diff --git a/rust-core/crates/vela-tun/src/tcp_stack.rs b/rust-core/crates/vela-tun/src/tcp_stack.rs
+--- a/rust-core/crates/vela-tun/src/tcp_stack.rs
++++ b/rust-core/crates/vela-tun/src/tcp_stack.rs
+@@ -2057,8 +2057,11 @@ async fn run_tun_tcp_flow_bridge(
+     }
+ 
+     let initial_sni_peek = vela_proto::extract_sni_hostname(&initial_burst);
+     let is_bypass_site = matches!(dst_addr.ip(), IpAddr::V4(v4) if ctx.dns_resolver.bypass_domain_ips.contains(v4))
+-        || initial_sni_peek.is_some_and(|sni| ctx.dns_resolver.is_custom_bypass_domain(sni));
++        || initial_sni_peek.is_some_and(|sni| {
++            ctx.dns_resolver.is_custom_bypass_domain(sni)
++                || vela_dns::is_russian_domestic_direct_domain(sni)
++        });
+     if is_bypass_site {
+         let is_mobile = ctx.router_cfg.read().is_mobile;
+         let mut upstream = connect_protected_tcp(

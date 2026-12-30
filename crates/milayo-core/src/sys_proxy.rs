@@ -17,7 +17,29 @@ use windows_sys::Win32::System::Registry::{
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-const DEFAULT_PROXY_OVERRIDE: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;<local>";
+/// WinInet proxy bypass list (kept well under Microsoft's 2064-character runtime limit).
+/// Excludes loopback/RFC1918 LAN addresses AND Russian domestic TLDs (`.ru`, `.su`, `.рф`) plus
+/// major Russian banking/government/ecosystem domains so sites using Russian Trusted Root CA
+/// (Минцифры) certificates, GOST TLS, or strict WAFs connect directly without proxy overhead.
+const DEFAULT_PROXY_OVERRIDE: &str = concat!(
+    "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;",
+    "172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;",
+    "192.168.*;*.local;",
+    "*.ru;*.su;*.xn--p1ai;",
+    "*.vk.com;*.vk.me;*.userapi.com;*.vk-cdn.net;*.vkuseraudio.net;*.vkuservideo.net;",
+    "*.yandex.net;*.yastatic.net;*.yandex.com;",
+    "*.sberbank.com;*.sber.com;*.moex.com;*.tinkoff.com;",
+    "*.ozon.com;*.wbstatic.net;*.2gis.com;*.kaspersky.com;*.drweb.com;*.mycdn.me;",
+    "<local>"
+);
+
+const LEGACY_PROXY_OVERRIDE_PREFIX: &str =
+    "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;";
+
+fn is_milayo_proxy_override(val: &str) -> bool {
+    val == DEFAULT_PROXY_OVERRIDE
+        || (val.starts_with(LEGACY_PROXY_OVERRIDE_PREFIX) && val.ends_with("<local>"))
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -183,7 +205,10 @@ fn normalize_stale_self_snapshot(mut snap: ProxySnapshot, active_server: &str) -
     let is_owned_loopback = snap.proxy_server.as_deref().is_some_and(|s| {
         let low = s.to_ascii_lowercase();
         low.starts_with("127.0.0.1:") || low.starts_with("socks=127.0.0.1:")
-    }) && snap.proxy_override.as_deref() == Some(DEFAULT_PROXY_OVERRIDE);
+    }) && snap
+        .proxy_override
+        .as_deref()
+        .is_some_and(is_milayo_proxy_override);
 
     if is_same_server || is_owned_loopback {
         snap.proxy_enable = Some(0);
@@ -391,5 +416,21 @@ mod tests {
         };
         let kept = normalize_stale_self_snapshot(foreign.clone(), "127.0.0.1:10808");
         assert_eq!(kept, foreign);
+    }
+
+    #[test]
+    fn proxy_override_bypasses_ru_domains_and_stays_under_wininet_limit() {
+        assert!(
+            DEFAULT_PROXY_OVERRIDE.len() < 1024,
+            "ProxyOverride must stay far below Windows 2064-char limit, got {}",
+            DEFAULT_PROXY_OVERRIDE.len()
+        );
+        assert!(DEFAULT_PROXY_OVERRIDE.contains("*.ru;"));
+        assert!(DEFAULT_PROXY_OVERRIDE.contains("*.xn--p1ai;"));
+        assert!(DEFAULT_PROXY_OVERRIDE.ends_with("<local>"));
+        assert!(is_milayo_proxy_override(DEFAULT_PROXY_OVERRIDE));
+        assert!(is_milayo_proxy_override(
+            "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;192.168.*;*.local;<local>"
+        ));
     }
 }

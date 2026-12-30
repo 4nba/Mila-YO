@@ -250,6 +250,25 @@ function Ensure-VelaTunAiSniFallbackPatch {
     }
 }
 
+function Ensure-VelaTunRuDirectBypassPatch {
+    $velaRoot = Join-Path $upstreamDir "VelaMirel"
+    $patchFile = Join-Path $patchesDir "vela-tun-ru-direct-bypass.patch"
+    if (-not (Test-Path $patchFile)) {
+        throw "Missing required patch file: $patchFile"
+    }
+    $tcpRs = Join-Path $velaRoot "rust-core\crates\vela-tun\src\tcp_stack.rs"
+    $tcpContent = Get-Content -Raw -Encoding UTF8 $tcpRs
+    if ($tcpContent -match "is_russian_domestic_direct_domain\(sni\)") {
+        Write-Host "  [VelaMirel] vela-tun Russian domestic direct-bypass patch already applied." -ForegroundColor Green
+        return
+    }
+    Write-Host "  Applying patches/vela-tun-ru-direct-bypass.patch to upstream/VelaMirel..." -ForegroundColor Yellow
+    git -C $velaRoot apply --whitespace=nowarn $patchFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply patches/vela-tun-ru-direct-bypass.patch to VelaMirel"
+    }
+}
+
 Write-Host "=== Mila YO Upstream Sync (pinned SHAs) ===" -ForegroundColor Cyan
 
 if ($CheckOnly) {
@@ -279,6 +298,7 @@ Ensure-VelaWindowsProtectPatch
 Ensure-VelaAiDnsMagicDnsFirstPatch
 Ensure-VelaAiDomainsExpandPatch
 Ensure-VelaTunAiSniFallbackPatch
+Ensure-VelaTunRuDirectBypassPatch
 
 if ($PrepareOnly) {
     Write-Host "`nUpstreams prepared at pinned commits and patched successfully." -ForegroundColor Green

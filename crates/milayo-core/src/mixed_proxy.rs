@@ -34,8 +34,42 @@ pub struct MixedSmartDns {
     pub resolver: Arc<SmartDnsResolver>,
     pub direct_ai_bypass: bool,
     pub direct_game_bypass: bool,
+    /// Connect directly (skipping DPI TLS fragmentation) for Russian domestic, banking,
+    /// government, and Russian Trusted Root CA (Минцифры) domains.
+    pub direct_ru_bypass: bool,
     /// Extra domains (exact or subdomain suffix) that always connect directly, skipping DPI.
     pub bypass_domains: Vec<String>,
+}
+
+/// Non-`.ru` Russian ecosystem, banking, broker, and CDN domains that should bypass DPI
+/// fragmentation alongside `.ru`, `.su`, and `.рф` (`xn--p1ai`).
+const EXTRA_RU_DIRECT_DOMAINS: &[&str] = &[
+    "sberbank.com",
+    "sber.com",
+    "moex.com",
+    "tinkoff.com",
+    "ozon.com",
+    "wildberries.by",
+    "wildberries.kz",
+    "wbstatic.net",
+    "yandex.com",
+    "mycdn.me",
+    "2gis.com",
+    "kaspersky.com",
+    "drweb.com",
+];
+
+pub fn is_russian_bypass_domain(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if vela_dns::is_russian_domestic_direct_domain(&clean) {
+        return true;
+    }
+    EXTRA_RU_DIRECT_DOMAINS.iter().any(|sfx| {
+        clean == *sfx
+            || (clean.len() > sfx.len()
+                && clean.ends_with(sfx)
+                && clean.as_bytes()[clean.len() - sfx.len() - 1] == b'.')
+    })
 }
 
 fn host_matches_domain_list(host: &str, domains: &[String]) -> bool {
@@ -54,6 +88,7 @@ fn should_bypass_dpi(host: &str, cfg: &MixedSmartDns) -> bool {
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
     (cfg.direct_ai_bypass && vela_dns::is_ai_geo_restricted_domain(&clean))
         || (cfg.direct_game_bypass && vela_dns::is_game_smart_dns_domain(&clean))
+        || (cfg.direct_ru_bypass && is_russian_bypass_domain(&clean))
         || host_matches_domain_list(&clean, &cfg.bypass_domains)
 }
 
@@ -1291,6 +1326,7 @@ mod tests {
             resolver: Arc::clone(&resolver),
             direct_ai_bypass: true,
             direct_game_bypass: false,
+            direct_ru_bypass: false,
             bypass_domains: Vec::new(),
         };
         assert!(should_bypass_dpi("Gemini.Google.Com.", &ai_only));
@@ -1303,15 +1339,33 @@ mod tests {
             resolver: Arc::clone(&resolver),
             direct_ai_bypass: false,
             direct_game_bypass: true,
+            direct_ru_bypass: false,
             bypass_domains: Vec::new(),
         };
         assert!(!should_bypass_dpi("gemini.google.com", &game_only));
         assert!(should_bypass_dpi("brawlstars.com", &game_only));
 
+        let ru_only = MixedSmartDns {
+            resolver: Arc::clone(&resolver),
+            direct_ai_bypass: false,
+            direct_game_bypass: false,
+            direct_ru_bypass: true,
+            bypass_domains: Vec::new(),
+        };
+        assert!(should_bypass_dpi("online.sberbank.ru", &ru_only));
+        assert!(should_bypass_dpi("gosuslugi.ru", &ru_only));
+        assert!(should_bypass_dpi("lkfl2.nalog.gov.ru", &ru_only));
+        assert!(should_bypass_dpi("президент.xn--p1ai", &ru_only));
+        assert!(should_bypass_dpi("vk.com", &ru_only));
+        assert!(should_bypass_dpi("moex.com", &ru_only));
+        assert!(!should_bypass_dpi("www.youtube.com", &ru_only));
+        assert!(!should_bypass_dpi("discord.com", &ru_only));
+
         let custom = MixedSmartDns {
             resolver,
             direct_ai_bypass: false,
             direct_game_bypass: false,
+            direct_ru_bypass: false,
             bypass_domains: vec!["sberbank.ru".to_owned(), "*.gosuslugi.ru".to_owned()],
         };
         assert!(should_bypass_dpi("sberbank.ru", &custom));

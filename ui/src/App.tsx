@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { AboutDialog } from "./AboutDialog";
+import { Icon, type IconName } from "./icons";
 import type {
   AppRuntimeState,
   AwgProbeResult,
@@ -79,27 +81,51 @@ function generateLanPassword(): string {
   return out;
 }
 
-const MODES: { id: RoutingMode; title: string; badge?: string; desc: string }[] = [
+const APP_VERSION = __APP_VERSION__;
+
+const NAV_ITEMS: { id: NavTab; label: string; icon: IconName }[] = [
+  { id: "dashboard", label: "Обзор", icon: "dashboard" },
+  { id: "autopilot", label: "Автопилот и DPI", icon: "bolt" },
+  { id: "network", label: "Сеть и туннели", icon: "network" },
+  { id: "diagnostics", label: "Диагностика и логи", icon: "pulse" },
+];
+
+const MODES: {
+  id: RoutingMode;
+  title: string;
+  badge?: string;
+  desc: string;
+  hint: string;
+  icon: IconName;
+}[] = [
   {
     id: "hybrid",
     title: "Гибрид",
     badge: "Авто",
-    desc: "YouTube и быстрые сайты через DPI, заблокированные и звонки TG — через WARP AWG",
+    icon: "layers",
+    desc: "DPI и туннель для заблокированных сайтов",
+    hint: "YouTube и быстрые сайты через DPI, заблокированные сайты и звонки Telegram — через WARP AWG",
   },
   {
     id: "dpi",
     title: "DPI",
-    desc: "Локальный каскадный desync + Smart-DNS + Telegram WS без внешнего VPN-туннеля",
+    icon: "bolt",
+    desc: "DPI-обход, Smart-DNS и Telegram без VPN",
+    hint: "Локальный каскадный desync + Smart-DNS + Telegram WS без внешнего VPN-туннеля",
   },
   {
     id: "warp",
     title: "WARP AWG",
-    desc: "Полный L3-туннель WireGuard / AmneziaWG (авто-WARP или свой .conf)",
+    icon: "shield",
+    desc: "Полный туннель WireGuard / AmneziaWG",
+    hint: "Полный L3-туннель WireGuard / AmneziaWG (авто-WARP или свой .conf)",
   },
   {
     id: "masque",
     title: "WARP MASQUE",
-    desc: "Туннель Cloudflare поверх HTTP/3 (QUIC) или HTTP/2 TCP; в TUN — системный туннель всего ПК",
+    icon: "cloud",
+    desc: "Cloudflare WARP через QUIC или TCP",
+    hint: "Туннель Cloudflare поверх HTTP/3 (QUIC) или HTTP/2 TCP; в TUN — системный туннель всего ПК",
   },
 ];
 
@@ -115,19 +141,34 @@ function formatBytes(bytes?: number): string {
   return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
 }
 
-function phaseLabel(phase: AppRuntimeState["phase"]): string {
-  switch (phase) {
-    case "running":
-      return "Подключено";
-    case "starting":
-      return "Подключение…";
-    case "stopping":
-      return "Остановка…";
-    case "error":
-      return "Ошибка запуска";
-    default:
-      return "Ожидание";
-  }
+type Tone = "ok" | "warn" | "err" | "muted";
+
+const DIAGNOSIS_INFO: Record<string, { label: string; tone: Tone }> = {
+  idle: { label: "Ожидание", tone: "muted" },
+  probing: { label: "Проверка сети…", tone: "warn" },
+  dpi_bypass_active: { label: "DPI-обход активен", tone: "ok" },
+  tspu_throttled_16kb: { label: "Ограничение 16 КБ", tone: "warn" },
+  tspu_hard_block: { label: "Жёсткая блокировка", tone: "err" },
+  regional_whitelist: { label: "Белый список провайдера", tone: "warn" },
+  offline: { label: "Сеть недоступна", tone: "err" },
+};
+
+const AUTOPILOT_STATE_LABELS: Record<string, string> = {
+  idle: "Ожидание",
+  probing: "Сканирование сети…",
+  active: "Активен",
+  warp_recommended: "Рекомендован WARP",
+  offline: "Нет сети",
+};
+
+function diagnosisInfo(raw?: string | null): { label: string; tone: Tone } {
+  if (!raw) return { label: "—", tone: "muted" };
+  return DIAGNOSIS_INFO[raw] ?? { label: raw, tone: "muted" };
+}
+
+function autopilotStateLabel(raw?: string | null): string {
+  if (!raw) return "—";
+  return AUTOPILOT_STATE_LABELS[raw] ?? raw;
 }
 
 export default function App() {
@@ -165,6 +206,8 @@ export default function App() {
   const [awgProbe, setAwgProbe] = useState<AwgProbeResult | null>(null);
   const [awgBusy, setAwgBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [importText, setImportText] = useState("");
   const [catalog, setCatalog] = useState<StrategyTemplate[]>([]);
   const [remoteCatalog, setRemoteCatalog] = useState<RemoteCatalog | null>(null);
@@ -177,6 +220,14 @@ export default function App() {
   const [batchSource, setBatchSource] = useState<"builtin" | "remote">("builtin");
   const [batchError, setBatchError] = useState<string | null>(null);
   const settingsRef = useRef<DesktopSettings>(DEFAULT_SETTINGS);
+  const copiedTimer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
+    },
+    [],
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -304,14 +355,21 @@ export default function App() {
     }
   };
 
-  const handleCopy = async (text: string, label: string) => {
+  const handleCopy = async (text: string, label: string, key?: string) => {
     try {
       await navigator.clipboard.writeText(text);
+      if (key) {
+        setCopiedField(key);
+        if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = window.setTimeout(() => setCopiedField(null), 1800);
+      }
       showToast(`Скопировано: ${label}`);
     } catch {
       showToast("Не удалось скопировать в буфер");
     }
   };
+
+  const closeAbout = useCallback(() => setAboutOpen(false), []);
 
   const handleOpenExternal = async (url: string) => {
     try {
@@ -601,6 +659,59 @@ export default function App() {
     (runtime.status?.dns?.queriesTotal ?? 0) +
     (runtime.status?.tun?.router?.dnsQueries ?? 0);
 
+  const currentMode =
+    MODES.find((m) => m.id === settings.routing_mode) ?? MODES[0];
+  const activeNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0];
+  const autoStateRaw = runtime.status?.autopilot?.state ?? null;
+  const autoDiagRaw = runtime.status?.autopilot?.diagnosis ?? null;
+  const autoDiag = diagnosisInfo(autoDiagRaw);
+  const autopilotLabel = isRunning
+    ? autoDiag.label
+    : autoStateRaw
+      ? autopilotStateLabel(autoStateRaw)
+      : "Не запущен";
+  const autopilotTone: Tone = isRunning ? autoDiag.tone : "muted";
+  const heroTone: "idle" | "starting" | "running" | "error" = isRunning
+    ? "running"
+    : isBusy
+      ? "starting"
+      : runtime.phase === "error"
+        ? "error"
+        : "idle";
+  const heroTitle =
+    heroTone === "running"
+      ? "Подключено"
+      : heroTone === "starting"
+        ? runtime.phase === "stopping"
+          ? "Остановка…"
+          : "Подключение…"
+        : heroTone === "error"
+          ? "Ошибка запуска"
+          : "Готово к подключению";
+  const heroIcon: IconName =
+    heroTone === "running"
+      ? "shieldCheck"
+      : heroTone === "starting"
+        ? "bolt"
+        : heroTone === "error"
+          ? "alert"
+          : "power";
+  const heroDescription = isRunning
+    ? `Режим «${currentMode.title}» · ${
+        settings.transport_scope === "tun"
+          ? "весь трафик ПК идёт через системный TUN"
+          : "локальный прокси для браузеров и приложений"
+      }`
+    : settings.transport_scope === "tun"
+      ? "Системный L3 TUN перехватывает весь трафик ПК без настройки прокси."
+      : "Локальный режим без прав администратора: SOCKS5 DPI, Smart\u2011DNS и Telegram WS Proxy.";
+  const heroHint = settings.hotkey_enabled
+    ? "Ctrl+Alt+M — быстрое управление"
+    : settings.transport_scope === "tun"
+      ? "Нужны права администратора"
+      : "Без прав администратора";
+  const isDaylight = settings.theme === "daylight";
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -610,97 +721,105 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Mila YO</div>
-            <div className="brand-sub">v0.5.3 · MIT</div>
+            <div className="brand-sub">v{APP_VERSION} · MIT</div>
           </div>
         </div>
 
         <nav className="nav-list" role="tablist" aria-label="Разделы Mila YO">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "dashboard"}
-            className="nav-btn"
-            onClick={() => setTab("dashboard")}
-          >
-            <span>Обзор</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "autopilot"}
-            className="nav-btn"
-            onClick={() => setTab("autopilot")}
-          >
-            <span>Автопилот и DPI</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "network"}
-            className="nav-btn"
-            onClick={() => setTab("network")}
-          >
-            <span>Сеть и туннели</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "diagnostics"}
-            className="nav-btn"
-            onClick={() => setTab("diagnostics")}
-          >
-            <span>Диагностика и логи</span>
-          </button>
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.id}
+              className="nav-btn"
+              onClick={() => setTab(item.id)}
+            >
+              <span className="nav-icon">
+                <Icon name={item.icon} size={18} />
+              </span>
+              <span>{item.label}</span>
+            </button>
+          ))}
         </nav>
 
         <div className="sidebar-footer">
-          <div className="pill-row">
-            <span>Права ПК</span>
-            <span className={`badge ${runtime.is_admin ? "ok" : ""}`}>
-              {runtime.is_admin ? "Админ" : "Обычные"}
-            </span>
-          </div>
-          <div className="pill-row">
-            <span>Wintun</span>
-            <span className={`badge ${runtime.wintun_path ? "ok" : "warn"}`}>
-              {runtime.wintun_path ? "Готов" : "Нет DLL"}
-            </span>
+          <div className="side-pills">
+            <div
+              className="pill-row"
+              title="Уровень прав процесса: для системного TUN нужен администратор"
+            >
+              <span className="pill-label">
+                <Icon name="key" size={14} />
+                Права
+              </span>
+              <span className={`badge ${runtime.is_admin ? "ok" : ""}`}>
+                {runtime.is_admin ? "Администратор" : "Обычные"}
+              </span>
+            </div>
+            <div
+              className="pill-row"
+              title="Подписанный драйвер Wintun для системного L3 TUN"
+            >
+              <span className="pill-label">
+                <Icon name="shield" size={14} />
+                Wintun
+              </span>
+              <span className={`badge ${runtime.wintun_path ? "ok" : "warn"}`}>
+                {runtime.wintun_path ? "Готов" : "Не найден"}
+              </span>
+            </div>
           </div>
           <button
             type="button"
             className="theme-toggle"
+            title="Переключить тему оформления"
             onClick={() =>
               void updateSettings({
-                theme: settings.theme === "daylight" ? "obsidian" : "daylight",
+                theme: isDaylight ? "obsidian" : "daylight",
               })
             }
           >
             <span>Тема</span>
-            <strong>{settings.theme === "daylight" ? "Daylight" : "Obsidian"}</strong>
+            <strong className="theme-current">
+              <Icon name={isDaylight ? "sun" : "moon"} size={15} />
+              {isDaylight ? "Светлая" : "Тёмная"}
+            </strong>
+          </button>
+          <button
+            type="button"
+            className="about-link"
+            title="Сведения о программе, версии и репозитории"
+            onClick={() => setAboutOpen(true)}
+          >
+            <span className="about-link-label">
+              <Icon name="info" size={16} />
+              О программе
+            </span>
+            <span className="about-version mono">v{APP_VERSION}</span>
           </button>
         </div>
       </aside>
 
       <main className="main-pane">
         <header className="topbar">
-          <div className="status-pill" aria-live="polite">
-            <span className={`dot ${runtime.phase}`} />
-            <span>{phaseLabel(runtime.phase)}</span>
-            {runtime.tun_summary && <span className="badge ok">TUN</span>}
-            {runtime.system_proxy_addr && <span className="badge ok">Прокси Windows</span>}
-            {isRunning && !runtime.tun_summary && !runtime.system_proxy_addr && (
-              <span className="badge accent">Локально</span>
-            )}
+          <div className="topbar-heading">
+            <span className="topbar-icon" aria-hidden="true">
+              <Icon name={activeNav.icon} size={17} />
+            </span>
+            <h1>{activeNav.label}</h1>
           </div>
 
-          <div className="topbar-meta tabular">
-            <span>
-              Автопилот:{" "}
-              <strong>{runtime.status?.autopilot?.diagnosis ?? runtime.status?.autopilot?.state ?? "—"}</strong>
-            </span>
-            <span>·</span>
-            <span>
-              Режим: <strong>{MODES.find((m) => m.id === settings.routing_mode)?.title}</strong>
+          <div className="topbar-meta">
+            <span
+              className={`autopilot-chip tone-${autopilotTone}`}
+              title={autoDiagRaw ? `Диагноз: ${autoDiagRaw}` : "Состояние автопилота"}
+            >
+              <span className="autopilot-chip-label">Автопилот</span>
+              <span className="autopilot-chip-value">
+                <span className="dot" />
+                {autopilotLabel}
+              </span>
             </span>
           </div>
         </header>
@@ -714,15 +833,20 @@ export default function App() {
 
           {tab === "dashboard" && (
             <>
-              <section className="card hero-card">
-                <div>
-                  <div className="card-title">Управление подключением</div>
-                  <p className="card-sub">
-                    {settings.transport_scope === "tun"
-                      ? "Системный L3 TUN перехватывает весь трафик ПК (браузеры, игры, Telegram, AI) без настройки прокси."
-                      : "Локальный режим без прав администратора: SOCKS5 DPI, Smart-DNS и Telegram WS Proxy."}
-                  </p>
-                  <div style={{ marginTop: 10 }}>
+              <section className={`card hero-card is-${heroTone}`}>
+                <div className="hero-content">
+                  <div className="hero-heading">
+                    <div className={`hero-icon is-${heroTone}`} aria-hidden="true">
+                      <Icon name={heroIcon} size={26} strokeWidth={1.9} />
+                    </div>
+                    <div className="hero-copy" aria-live="polite">
+                      <div className="eyebrow">Управление подключением</div>
+                      <h2 className="hero-title">{heroTitle}</h2>
+                      <p className="hero-sub">{heroDescription}</p>
+                    </div>
+                  </div>
+
+                  <div className="hero-controls">
                     <div
                       className="segmented"
                       role="radiogroup"
@@ -747,52 +871,50 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+                    {settings.transport_scope === "local" && (
+                      <label
+                        className={`check-line ${isRunning || isBusy ? "is-disabled" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={settings.system_proxy}
+                          disabled={isRunning || isBusy}
+                          onChange={(e) =>
+                            void updateSettings({ system_proxy: e.target.checked })
+                          }
+                        />
+                        <span>
+                          Автонастройка прокси Windows для браузеров — откат при остановке
+                        </span>
+                      </label>
+                    )}
                   </div>
-                  {settings.transport_scope === "local" && (
-                    <label
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        marginTop: 10,
-                        fontSize: 12,
-                        color: "var(--text-muted)",
-                        cursor: isRunning || isBusy ? "not-allowed" : "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={settings.system_proxy}
-                        disabled={isRunning || isBusy}
-                        onChange={(e) =>
-                          void updateSettings({ system_proxy: e.target.checked })
-                        }
-                      />
-                      <span>
-                        Автонастройка прокси Windows (браузеры работают сразу без прав админа; откатывается при остановке)
-                      </span>
-                    </label>
-                  )}
                 </div>
 
-                <button
-                  type="button"
-                  className={`power-btn ${isRunning ? "is-running" : ""}`}
-                  disabled={
-                    isBusy ||
-                    (!isRunning &&
-                      (needsAdminForTun || needsWintunForTun || needsLanPassword))
-                  }
-                  onClick={() => void handleTogglePower()}
-                >
-                  {isBusy
-                    ? runtime.phase === "starting"
-                      ? "Подключение…"
-                      : "Остановка…"
-                    : isRunning
-                      ? "Отключить"
-                      : "Подключить"}
-                </button>
+                <div className="hero-side">
+                  <button
+                    type="button"
+                    className={`power-btn ${isRunning ? "is-running" : ""} ${isBusy ? "is-busy" : ""}`}
+                    disabled={
+                      isBusy ||
+                      (!isRunning &&
+                        (needsAdminForTun || needsWintunForTun || needsLanPassword))
+                    }
+                    onClick={() => void handleTogglePower()}
+                  >
+                    <Icon name={isBusy ? "bolt" : "power"} size={18} strokeWidth={2} />
+                    <span>
+                      {isBusy
+                        ? runtime.phase === "starting"
+                          ? "Подключение…"
+                          : "Остановка…"
+                        : isRunning
+                          ? "Отключить"
+                          : "Подключить"}
+                    </span>
+                  </button>
+                  <span className="hero-hint">{heroHint}</span>
+                </div>
               </section>
 
               {needsLanPassword && (
@@ -863,6 +985,7 @@ export default function App() {
                     disabled={probeBusy}
                     onClick={() => void handleRunChannelProbe()}
                   >
+                    <Icon name="bolt" size={15} />
                     {probeBusy ? "Проверяем каналы…" : "Тест каналов"}
                   </button>
                 </div>
@@ -924,23 +1047,37 @@ export default function App() {
                 )}
 
                 <div className="mode-grid" role="radiogroup" aria-label="Режим маршрутизации">
-                  {MODES.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={settings.routing_mode === m.id}
-                      className="mode-card"
-                      disabled={isRunning || isBusy}
-                      onClick={() => void updateSettings({ routing_mode: m.id })}
-                    >
-                      <div className="mode-head">
-                        <span className="mode-name">{m.title}</span>
-                        {m.badge && <span className="badge accent">{m.badge}</span>}
-                      </div>
-                      <span className="mode-desc">{m.desc}</span>
-                    </button>
-                  ))}
+                  {MODES.map((m) => {
+                    const selected = settings.routing_mode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className="mode-card"
+                        disabled={isRunning || isBusy}
+                        title={m.hint}
+                        onClick={() => void updateSettings({ routing_mode: m.id })}
+                      >
+                        <div className="mode-head">
+                          <span className="mode-title-wrap">
+                            <span className="mode-icon" aria-hidden="true">
+                              <Icon name={m.icon} size={17} />
+                            </span>
+                            <span className="mode-name">{m.title}</span>
+                          </span>
+                          <span className="mode-tail">
+                            {m.badge && <span className="badge accent">{m.badge}</span>}
+                            <span className="mode-check" aria-hidden="true">
+                              {selected && <Icon name="check" size={13} strokeWidth={2.6} />}
+                            </span>
+                          </span>
+                        </div>
+                        <span className="mode-desc">{m.desc}</span>
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {settings.transport_scope === "local" &&
@@ -981,14 +1118,19 @@ export default function App() {
                     <div className="endpoint-actions">
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className={`btn btn-sm copy-btn ${copiedField === "socks" ? "is-copied" : ""}`}
                         disabled={!runtime.socks_addr}
                         onClick={() =>
                           runtime.socks_addr &&
-                          void handleCopy(`http://${runtime.socks_addr}`, "HTTP / SOCKS5 прокси")
+                          void handleCopy(
+                            `http://${runtime.socks_addr}`,
+                            "HTTP / SOCKS5 прокси",
+                            "socks",
+                          )
                         }
                       >
-                        Копировать
+                        <Icon name={copiedField === "socks" ? "check" : "copy"} size={14} />
+                        {copiedField === "socks" ? "Скопировано" : "Копировать"}
                       </button>
                     </div>
                   </div>
@@ -1001,13 +1143,15 @@ export default function App() {
                     <div className="endpoint-actions">
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className={`btn btn-sm copy-btn ${copiedField === "dns" ? "is-copied" : ""}`}
                         disabled={!runtime.dns_addr}
                         onClick={() =>
-                          runtime.dns_addr && void handleCopy(runtime.dns_addr, "Smart-DNS")
+                          runtime.dns_addr &&
+                          void handleCopy(runtime.dns_addr, "Smart-DNS", "dns")
                         }
                       >
-                        Копировать
+                        <Icon name={copiedField === "dns" ? "check" : "copy"} size={14} />
+                        {copiedField === "dns" ? "Скопировано" : "Копировать"}
                       </button>
                     </div>
                   </div>
@@ -1020,13 +1164,15 @@ export default function App() {
                     <div className="endpoint-actions">
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className={`btn btn-sm copy-btn ${copiedField === "tg" ? "is-copied" : ""}`}
                         disabled={!runtime.tg_link}
                         onClick={() =>
-                          runtime.tg_link && void handleCopy(runtime.tg_link, "tg://proxy")
+                          runtime.tg_link &&
+                          void handleCopy(runtime.tg_link, "tg://proxy", "tg")
                         }
                       >
-                        Копировать
+                        <Icon name={copiedField === "tg" ? "check" : "copy"} size={14} />
+                        {copiedField === "tg" ? "Скопировано" : "Копировать"}
                       </button>
                       <button
                         type="button"
@@ -1037,6 +1183,7 @@ export default function App() {
                         }
                       >
                         Открыть TG
+                        <Icon name="external" size={13} />
                       </button>
                     </div>
                   </div>
@@ -1050,13 +1197,14 @@ export default function App() {
                     </span>
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className={`btn btn-sm copy-btn ${copiedField === "masque" ? "is-copied" : ""}`}
                       onClick={() =>
                         runtime.masque_addr &&
-                        void handleCopy(`socks5://${runtime.masque_addr}`, "WARP MASQUE")
+                        void handleCopy(`socks5://${runtime.masque_addr}`, "WARP MASQUE", "masque")
                       }
                     >
-                      Копировать
+                      <Icon name={copiedField === "masque" ? "check" : "copy"} size={14} />
+                      {copiedField === "masque" ? "Скопировано" : "Копировать"}
                     </button>
                   </div>
                 )}
@@ -1145,12 +1293,21 @@ export default function App() {
                 <div className="metrics-grid tabular">
                   <div className="metric-tile">
                     <div className="metric-label">Состояние</div>
-                    <div className="metric-val">{runtime.status?.autopilot?.state ?? "idle"}</div>
+                    <div className="metric-val metric-text">
+                      {autopilotStateLabel(runtime.status?.autopilot?.state ?? "idle")}
+                    </div>
                   </div>
-                  <div className="metric-tile">
+                  <div
+                    className="metric-tile"
+                    title={
+                      runtime.status?.autopilot?.diagnosis
+                        ? `Код диагноза: ${runtime.status.autopilot.diagnosis}`
+                        : undefined
+                    }
+                  >
                     <div className="metric-label">Диагноз ТСПУ</div>
-                    <div className="metric-val">
-                      {runtime.status?.autopilot?.diagnosis ?? "—"}
+                    <div className="metric-val metric-text">
+                      {diagnosisInfo(runtime.status?.autopilot?.diagnosis).label}
                     </div>
                   </div>
                   <div className="metric-tile">
@@ -2125,6 +2282,13 @@ export default function App() {
           )}
         </div>
       </main>
+
+      <AboutDialog
+        open={aboutOpen}
+        version={APP_VERSION}
+        onClose={closeAbout}
+        onOpenExternal={(url) => void handleOpenExternal(url)}
+      />
 
       {toast && (
         <div className="toast" role="status" aria-live="polite">

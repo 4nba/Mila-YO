@@ -26,7 +26,7 @@ pub mod windivert;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -378,26 +378,25 @@ impl MilaEngine {
         let tg_info = if let Some(tg_cfg_ref) = self.config.tg_proxy.as_ref() {
             let mut tg_cfg = tg_cfg_ref.clone();
             #[cfg(windows)]
-            if self.config.tun.is_some() {
-                if tg_cfg.socks_port.is_none() {
-                    // Port 0 allocates an ephemeral loopback port and avoids conflicts with other proxies.
-                    tg_cfg.socks_port = Some(0);
+            if self.config.tun.is_some() && tg_cfg.socks_port.is_none() {
+                // Port 0 allocates an ephemeral loopback port for `vela-tun` Telegram DC routing.
+                tg_cfg.socks_port = Some(0);
+            }
+            // Always route Telegram WS outbound through the protected local `vela-dpi` SOCKS5
+            // listener (in both Local Proxy and TUN modes) so Cloudflare proxy domains
+            // (`kws*.pclead.co.uk` etc.) bypass ISP TLS throttling and never loop into Wintun.
+            let has_outbound_override = tg_cfg.extra_args.as_deref().is_some_and(|a| {
+                a.contains("--outbound-proxy") || a.contains("--no-outbound-proxy")
+            });
+            if !has_outbound_override {
+                let mut extra = tg_cfg.extra_args.unwrap_or_default();
+                if !extra.is_empty() {
+                    extra.push(' ');
                 }
-                // Route Telegram WS outbound through protected local DPI SOCKS5 so it never loops into Wintun.
-                let has_outbound = tg_cfg
-                    .extra_args
-                    .as_deref()
-                    .is_some_and(|a| a.contains("--outbound-proxy"));
-                if !has_outbound {
-                    let mut extra = tg_cfg.extra_args.unwrap_or_default();
-                    if !extra.is_empty() {
-                        extra.push(' ');
-                    }
-                    extra.push_str(&format!(
-                        "--outbound-proxy socks5://127.0.0.1:{dpi_internal_port}"
-                    ));
-                    tg_cfg.extra_args = Some(extra);
-                }
+                extra.push_str(&format!(
+                    "--outbound-proxy socks5://127.0.0.1:{dpi_internal_port}"
+                ));
+                tg_cfg.extra_args = Some(extra);
             }
             let srv = TgWsProxyServer::start(&tg_cfg)
                 .await
@@ -456,6 +455,7 @@ impl MilaEngine {
                     resolver: Arc::clone(&self.dns_resolver),
                     direct_ai_bypass: self.config.ai_smart_dns,
                     direct_game_bypass: self.config.game_smart_dns,
+                    direct_ru_bypass: true,
                     bypass_domains: self.config.bypass_domains.clone(),
                 }),
             )
@@ -568,6 +568,8 @@ impl MilaEngine {
         let tick_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3));
             let mut tick_count: u64 = 0;
+            let mut last_wall = SystemTime::now();
+            let mut last_mono = Instant::now();
             loop {
                 tokio::select! {
                     biased;
@@ -578,6 +580,49 @@ impl MilaEngine {
                     }
                     _ = interval.tick() => {
                         tick_count = tick_count.wrapping_add(1);
+
+                        // Detect system sleep/hibernation resume (wall clock jumped far ahead of
+                        // monotonic ticks) and flush stale DNS / DPI host caches immediately.
+                        let now_wall = SystemTime::now();
+                        let now_mono = Instant::now();
+                        let wall_gap = now_wall
+                            .duration_since(last_wall)
+                            .unwrap_or_default();
+                        let mono_gap = now_mono.saturating_duration_since(last_mono);
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                        if wall_gap > Duration::from_secs(30) || mono_gap > Duration::from_secs(30) {
+                            info!(
+                                wall_gap_secs = wall_gap.as_secs(),
+                                "System wake from sleep detected; flushing DNS and DPI caches"
+                            );
+                            eng.dns_resolver.clear_cache();
+                            vela_dpi::clear_host_strategy_cache();
+                        }
+
+                        // Self-heal internal `vela-dpi` SOCKS5 listener if it ever stopped unexpectedly.
+                        if eng.dpi.listen_port() == 0 {
+                            let dpi_ref = Arc::clone(&eng.dpi);
+                            let p = eng.config.resolve_preset();
+                            let mob = eng.config.is_mobile_profile();
+                            let target_port = dpi_internal_port;
+                            match tokio::task::spawn_blocking(move || {
+                                dpi_ref.start("127.0.0.1", target_port, p, mob)
+                            })
+                            .await
+                            {
+                                Ok(Ok(bound)) => {
+                                    warn!(port = bound, "Internal Vela DPI SOCKS5 listener auto-recovered");
+                                }
+                                Ok(Err(err)) => {
+                                    warn!(%err, "Failed to auto-recover internal Vela DPI SOCKS5 listener");
+                                }
+                                Err(err) => {
+                                    warn!(%err, "DPI auto-recovery task panicked");
+                                }
+                            }
+                        }
+
                         if let Some(ap) = eng.autopilot() {
                             let sample = eng.sample_combined_dpi_counters();
                             let auto = eng.autopilot_enabled.load(Ordering::Acquire);
@@ -602,8 +647,12 @@ impl MilaEngine {
                                     false
                                 }
                             };
-                            if changed && eng.autopilot_enabled.load(Ordering::Acquire) {
-                                eng.start_autopilot_probe(true);
+                            if changed {
+                                eng.dns_resolver.clear_cache();
+                                vela_dpi::clear_host_strategy_cache();
+                                if eng.autopilot_enabled.load(Ordering::Acquire) {
+                                    eng.start_autopilot_probe(true);
+                                }
                             }
                         }
                     }

@@ -130,6 +130,7 @@ export interface TgProxyTelemetry {
   listen?: string;
   tgLink?: string;
   socks?: string | null;
+  restarts?: number;
   error?: string | null;
 }
 

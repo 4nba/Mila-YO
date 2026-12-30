@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -48,9 +48,21 @@ pub struct TgProxyInfo {
 pub struct TgWsProxyServer {
     info: Arc<Mutex<Option<TgProxyInfo>>>,
     running: Arc<AtomicBool>,
+    restarts: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+fn generate_mtproto_secret_hex() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 impl TgWsProxyServer {
@@ -70,9 +82,8 @@ impl TgWsProxyServer {
             parts.push("--link-ip".to_owned());
             parts.push("127.0.0.1".to_owned());
         }
-        if let Some(sec) = cfg.secret.as_deref() {
-            let trimmed = sec.trim();
-            if !trimmed.is_empty() {
+        let secret_hex = match cfg.secret.as_deref().map(str::trim) {
+            Some(trimmed) if !trimmed.is_empty() => {
                 if trimmed.len() < 32
                     || trimmed.len() % 2 != 0
                     || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
@@ -81,10 +92,15 @@ impl TgWsProxyServer {
                         "invalid Telegram MTProto secret: expected at least 32 even hex characters"
                     );
                 }
-                parts.push("--secret".to_owned());
-                parts.push(trimmed.to_owned());
+                trimmed.to_owned()
             }
-        }
+            // Pin a stable random secret per server instance so supervisor restarts keep the
+            // exact same `tg://proxy` credentials for already-configured Telegram clients.
+            _ => generate_mtproto_secret_hex(),
+        };
+        parts.push("--secret".to_owned());
+        parts.push(secret_hex);
+
         if let Some(sp) = cfg.socks_port {
             parts.push("--socks-enabled".to_owned());
             parts.push("--socks-host".to_owned());
@@ -95,13 +111,23 @@ impl TgWsProxyServer {
         if cfg.default_domains {
             parts.push("--default-domains".to_owned());
         }
+        let extra_trimmed = cfg.extra_args.as_deref().map(str::trim).unwrap_or("");
+        if !extra_trimmed.contains("--cf-connect-timeout") {
+            parts.push("--cf-connect-timeout".to_owned());
+            parts.push("5".to_owned());
+        }
+
+        let mut extra_args = extra_trimmed.to_owned();
+        if extra_args.contains("--outbound-proxy") && !extra_args.contains("--no-proxy") {
+            // Explicitly override ambient NO_PROXY: its validation rejects bare IPv6 entries
+            // such as `::1`, which are common and must not prevent our embedded proxy from starting.
+            extra_args.push_str(" --no-proxy 127.0.0.1,localhost");
+        }
 
         let mut cli_line = parts.join(" ");
-        if let Some(extra) = cfg.extra_args.as_deref()
-            && !extra.trim().is_empty()
-        {
+        if !extra_args.is_empty() {
             cli_line.push(' ');
-            cli_line.push_str(extra.trim());
+            cli_line.push_str(&extra_args);
         }
 
         let tg_cfg = TgConfig::try_from_cli_line(&cli_line)
@@ -111,43 +137,112 @@ impl TgWsProxyServer {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (listen_tx, listen_rx) = oneshot::channel::<ListenInfo>();
         let info_holder: Arc<Mutex<Option<TgProxyInfo>>> = Arc::new(Mutex::new(None));
-        let info_for_cb = Arc::clone(&info_holder);
+        let info_for_task = Arc::clone(&info_holder);
         let running = Arc::new(AtomicBool::new(false));
-        let running_cb = Arc::clone(&running);
-        let running_exit = Arc::clone(&running);
+        let running_task = Arc::clone(&running);
+        let restarts = Arc::new(AtomicU64::new(0));
+        let restarts_task = Arc::clone(&restarts);
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let last_error_exit = Arc::clone(&last_error);
+        let last_error_task = Arc::clone(&last_error);
 
         let task = tokio::spawn(async move {
-            let shutdown_fut = async move {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
+            let mut initial_tx = Some(listen_tx);
+            let mut backoff_secs: u64 = 1;
+
+            loop {
+                let mut child_shutdown_rx = shutdown_rx.clone();
+                let shutdown_fut = async move {
+                    while !*child_shutdown_rx.borrow() {
+                        if child_shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+
+                let info_cb = Arc::clone(&info_for_task);
+                let running_cb = Arc::clone(&running_task);
+                let last_err_cb = Arc::clone(&last_error_task);
+                let mut tx_slot = initial_tx.take();
+                let bound_this_attempt = Arc::new(AtomicBool::new(false));
+                let bound_cb = Arc::clone(&bound_this_attempt);
+                let attempt_started = Instant::now();
+
+                let res = run_with_listen(tg_cfg.clone(), shutdown_fut, move |li| {
+                    let tg_link = if cfg_bind_loopback {
+                        normalize_loopback_tg_link(&li.tg_link, li.addr.port())
+                    } else {
+                        li.tg_link.clone()
+                    };
+                    let snapshot = TgProxyInfo {
+                        listen_addr: li.addr,
+                        tg_link,
+                        socks_addr: li.socks_addr,
+                    };
+                    *info_cb.lock() = Some(snapshot);
+                    *last_err_cb.lock() = None;
+                    running_cb.store(true, Ordering::Release);
+                    bound_cb.store(true, Ordering::Release);
+                    if let Some(tx) = tx_slot.take() {
+                        let _ = tx.send(li);
+                    }
+                })
+                .await;
+
+                running_task.store(false, Ordering::Release);
+                let is_shutdown = *shutdown_rx.borrow();
+                if is_shutdown {
+                    break;
+                }
+
+                // If the very first attempt failed before binding, propagate error to caller.
+                if !bound_this_attempt.load(Ordering::Acquire) && info_for_task.lock().is_none() {
+                    if let Err(err) = res {
+                        *last_error_task.lock() = Some(err.to_string());
+                        warn!(%err, "Telegram WS proxy failed on initial start");
+                    }
+                    break;
+                }
+
+                // Reset backoff only after a reasonably stable run, otherwise a crash loop
+                // right after binding would keep retrying every second forever.
+                if bound_this_attempt.load(Ordering::Acquire)
+                    && attempt_started.elapsed() >= Duration::from_secs(30)
+                {
+                    backoff_secs = 1;
+                }
+                match res {
+                    Err(err) => {
+                        *last_error_task.lock() = Some(err.to_string());
+                        warn!(
+                            %err,
+                            backoff_secs,
+                            "Telegram WS proxy exited unexpectedly; scheduling auto-restart"
+                        );
+                    }
+                    Ok(()) => {
+                        warn!(
+                            backoff_secs,
+                            "Telegram WS proxy stopped unexpectedly; scheduling auto-restart"
+                        );
                     }
                 }
-            };
 
-            let res = run_with_listen(tg_cfg, shutdown_fut, move |li| {
-                let tg_link = if cfg_bind_loopback {
-                    normalize_loopback_tg_link(&li.tg_link, li.addr.port())
-                } else {
-                    li.tg_link.clone()
-                };
-                let snapshot = TgProxyInfo {
-                    listen_addr: li.addr,
-                    tg_link,
-                    socks_addr: li.socks_addr,
-                };
-                *info_for_cb.lock() = Some(snapshot);
-                running_cb.store(true, Ordering::Release);
-                let _ = listen_tx.send(li);
-            })
-            .await;
-
-            running_exit.store(false, Ordering::Release);
-            if let Err(err) = res {
-                *last_error_exit.lock() = Some(err.to_string());
-                warn!(%err, "Telegram WS proxy exited with error");
+                let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = &mut sleep => {}
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                restarts_task.fetch_add(1, Ordering::Relaxed);
+                backoff_secs = (backoff_secs * 2).min(15);
             }
         });
 
@@ -175,6 +270,7 @@ impl TgWsProxyServer {
                 Ok(Self {
                     info: info_holder,
                     running,
+                    restarts,
                     last_error,
                     shutdown_tx,
                     task,
@@ -205,6 +301,7 @@ impl TgWsProxyServer {
 
     pub fn snapshot_json(&self) -> String {
         let is_running = self.running.load(Ordering::Acquire);
+        let restarts = self.restarts.load(Ordering::Relaxed);
         let err = self.last_error.lock().clone();
         match self.info() {
             Some(i) => serde_json::json!({
@@ -213,11 +310,13 @@ impl TgWsProxyServer {
                 "tgLink": redact_tg_link(&i.tg_link),
                 "tgLinkRedacted": true,
                 "socks": i.socks_addr.map(|s| s.to_string()),
+                "restarts": restarts,
                 "error": err,
             })
             .to_string(),
             None => serde_json::json!({
                 "running": false,
+                "restarts": restarts,
                 "error": err,
             })
             .to_string(),
