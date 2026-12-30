@@ -123,7 +123,11 @@ fn is_origin_cdn_requiring_dpi(ip: IpAddr) -> bool {
     let is_google = (a == 142 && (250..=251).contains(&b))
         || (a == 172 && b == 217)
         || (a == 216 && b == 58 && (192..=223).contains(&c))
-        || (a == 74 && b == 125);
+        || (a == 74 && b == 125)
+        || (a == 64 && b == 233 && (160..=191).contains(&c))
+        || (a == 108 && b == 177 && c < 128)
+        || (a == 173 && b == 194)
+        || (a == 209 && b == 85 && c >= 128);
     is_cf || is_google
 }
 
@@ -1434,6 +1438,7 @@ mod tests {
             "188.114.97.1",
             "142.250.74.46",
             "172.217.16.14",
+            "64.233.163.101",
         ] {
             assert!(
                 is_origin_cdn_requiring_dpi(cdn_ip.parse().unwrap()),

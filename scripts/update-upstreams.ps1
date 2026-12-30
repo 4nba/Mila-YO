@@ -220,7 +220,7 @@ function Ensure-VelaAiDomainsExpandPatch {
     }
     $libRs = Join-Path $velaRoot "rust-core\crates\vela-dns\src\lib.rs"
     $libContent = Get-Content -Raw -Encoding UTF8 $libRs
-    if ($libContent -match "antigravity-pa\.googleapis\.com") {
+    if ($libContent -match "flow\.google\.com") {
         Write-Host "  [VelaMirel] AI Smart-DNS domain expansion patch already applied." -ForegroundColor Green
         return
     }

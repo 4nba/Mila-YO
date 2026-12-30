@@ -1,8 +1,8 @@
 diff --git a/rust-core/crates/vela-dns/src/lib.rs b/rust-core/crates/vela-dns/src/lib.rs
-index 60495cd..c39cc6a 100644
+index 60495cd..913cee1 100644
 --- a/rust-core/crates/vela-dns/src/lib.rs
 +++ b/rust-core/crates/vela-dns/src/lib.rs
-@@ -120,32 +120,106 @@ pub fn is_game_smart_dns_domain(host: &str) -> bool {
+@@ -120,32 +120,120 @@ pub fn is_game_smart_dns_domain(host: &str) -> bool {
  pub fn is_ai_geo_restricted_domain(host: &str) -> bool {
      const SUFFIXES: &[&str] = &[
          "gemini.google.com",
@@ -42,13 +42,16 @@ index 60495cd..c39cc6a 100644
 +        "ogads-pa.clients6.google.com",
 +        "ogs.google.com",
 +        "feedback-pa.googleapis.com",
++        "feedback-pa.clients6.google.com",
 +        "content-push.googleapis.com",
++        "signaler-pa.apis-tpczero.goog",
          "jnn-pa.googleapis.com",
          "bard-pa.googleapis.com",
          "alkalimakersuite-pa.googleapis.com",
          "alkalimakersuite-pa.clients6.google.com",
          "aisandbox-pa.googleapis.com",
 +        "aisandbox-pa.clients6.google.com",
++        "enterprise-aisandbox-pa.googleapis.com",
          "aistudio.google.com",
 +        "makersuite.google.com",
 +        "ai.studio",
@@ -58,17 +61,28 @@ index 60495cd..c39cc6a 100644
 +        "one.google.com",
          "notebooklm.google.com",
 +        "notebooklm.google",
++        "notebook.google",
 +        "notebook.google.com",
++        "notebook.cloud.google.com",
++        "notebooklm.cloud.google.com",
 +        "notebooklm-pa.googleapis.com",
 +        "notebooklm-pa.clients6.google.com",
 +        "notebooklm.googleapis.com",
++        "notebooklm.clients6.google.com",
++        "notebook-pa.googleapis.com",
 +        "tailwind-pa.googleapis.com",
 +        "tailwind-pa.clients6.google.com",
 +        "scf.usercontent.goog",
          "labs.google",
 +        "labs.google.com",
++        "aitestkitchen.withgoogle.com",
++        "stitch.withgoogle.com",
++        "playground.google",
 +        "flow.google",
++        "flow.google.com",
 +        "opal.google",
++        "opal.google.com",
++        "opal.withgoogle.com",
 +        "jules.google",
 +        "jules.google.com",
          "chatgpt.com",
@@ -109,7 +123,7 @@ index 60495cd..c39cc6a 100644
      ];
      SUFFIXES.iter().any(|sfx| {
          host == *sfx
-@@ -502,20 +576,80 @@ mod tests {
+@@ -502,20 +590,85 @@ mod tests {
      fn ai_domain_list_covers_gemini_chatgpt_claude_grok_perplexity() {
          for host in [
              "gemini.google.com",
@@ -149,7 +163,12 @@ index 60495cd..c39cc6a 100644
 +            "labs.google",
 +            "labs.google.com",
 +            "flow.google",
++            "flow.google.com",
++            "enterprise-aisandbox-pa.googleapis.com",
++            "feedback-pa.clients6.google.com",
 +            "opal.google",
++            "opal.google.com",
++            "notebook.google",
 +            "jules.google",
 +            "jules.google.com",
              "chatgpt.com",
